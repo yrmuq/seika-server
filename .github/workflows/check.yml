@@ -1,0 +1,23 @@
+name: Check
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    branches: [main, dev]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  trivy:
+    uses: ./.github/workflows/trivy.yml
+  check:
+    if: always() && !cancelled()
+    needs: trivy
+    runs-on: ubuntu-26.04
+    steps:
+      - run: test "${{ needs.trivy.result }}" = success

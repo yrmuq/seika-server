@@ -1,0 +1,565 @@
+use axum::body::Body;
+use axum::extract::{Path, State};
+use axum::http::header::CONTENT_TYPE;
+use axum::http::Response;
+use axum::routing::{delete, get, patch};
+use axum::{Json, Router};
+use chrono::{Duration, Utc};
+use serde::Deserialize;
+use uuid::Uuid;
+
+use crate::auth::{generate_random_token, generate_totp_secret, hash_password, sha256_hex};
+use crate::db::record_audit;
+use crate::errors::{ApiError, ApiResult};
+use crate::i18n::load_safe_catalog_file;
+use crate::routes::auth::{validate_password, validate_username};
+use crate::state::{AppState, RootUser};
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/", get(serve_index))
+        .route("/app.js", get(serve_js))
+        .route("/style.css", get(serve_css))
+        .route("/admin/languages/{file}", get(serve_language))
+        .route("/admin/api/v1/overview", get(overview))
+        .route("/admin/api/v1/users", get(list_users).post(create_user))
+        .route("/admin/api/v1/users/{id}", patch(update_user).delete(delete_user))
+        .route("/admin/api/v1/invites", get(list_invites).post(create_invite))
+        .route("/admin/api/v1/invites/{id}", delete(delete_invite))
+        .route("/admin/api/v1/chats", get(list_chats))
+        .route("/admin/api/v1/chats/{id}", delete(delete_chat))
+        .route("/admin/api/v1/bots", get(list_bots))
+        .route("/admin/api/v1/bots/{id}", delete(delete_bot))
+        .route("/admin/api/v1/audit", get(list_audit))
+}
+
+async fn serve_static_asset(
+    state: &AppState,
+    filename: &str,
+    content_type: &'static str,
+) -> ApiResult<Response<Body>> {
+    let path = state.config.admin_ui_dir.join(filename);
+    let bytes = tokio::fs::read(&path)
+        .await
+        .map_err(|_| ApiError::not_found("Admin UI asset not found"))?;
+    Response::builder()
+        .header(CONTENT_TYPE, content_type)
+        .body(Body::from(bytes))
+        .map_err(|_| ApiError::internal("Failed to build static response"))
+}
+
+async fn serve_index(State(state): State<AppState>) -> ApiResult<Response<Body>> {
+    serve_static_asset(&state, "index.html", "text/html; charset=utf-8").await
+}
+
+async fn serve_js(State(state): State<AppState>) -> ApiResult<Response<Body>> {
+    serve_static_asset(&state, "app.js", "application/javascript; charset=utf-8").await
+}
+
+async fn serve_css(State(state): State<AppState>) -> ApiResult<Response<Body>> {
+    serve_static_asset(&state, "style.css", "text/css; charset=utf-8").await
+}
+
+async fn serve_language(
+    State(state): State<AppState>,
+    Path(file): Path<String>,
+) -> ApiResult<Response<Body>> {
+    let text = load_safe_catalog_file(&state.config.languages_dir, &file)
+        .ok_or_else(|| ApiError::not_found("Language catalog not found"))?;
+    Response::builder()
+        .header(CONTENT_TYPE, "text/plain; charset=utf-8")
+        .body(Body::from(text))
+        .map_err(|_| ApiError::internal("Failed to build language response"))
+}
+
+async fn overview(
+    State(state): State<AppState>,
+    RootUser(_root): RootUser,
+) -> ApiResult<Json<serde_json::Value>> {
+    let (users_count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM users")
+        .fetch_one(&state.db)
+        .await?;
+    let (chats_count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM chats")
+        .fetch_one(&state.db)
+        .await?;
+    let (bots_count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM bots")
+        .fetch_one(&state.db)
+        .await?;
+    let (active_calls,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM calls WHERE active = TRUE")
+            .fetch_one(&state.db)
+            .await?;
+    let (open_invites,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM invites WHERE used_at IS NULL AND (expires_at IS NULL OR expires_at > NOW())",
+    )
+    .fetch_one(&state.db)
+    .await?;
+
+    Ok(Json(serde_json::json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "domain": state.config.domain,
+        "registration_mode": state.config.registration_mode,
+        "max_file_size_mb": state.config.max_file_size_mb,
+        "file_ttl_days": state.config.file_ttl_days,
+        "push_modes": state.config.enabled_push_modes(),
+        "counts": {
+            "users": users_count,
+            "chats": chats_count,
+            "bots": bots_count,
+            "active_calls": active_calls,
+            "open_invites": open_invites,
+        },
+    })))
+}
+
+#[derive(sqlx::FromRow)]
+struct AdminUserRow {
+    id: Uuid,
+    username: String,
+    display_name: String,
+    is_root: bool,
+    is_disabled: bool,
+    totp_verified: bool,
+    last_seen_at: chrono::DateTime<Utc>,
+    created_at: chrono::DateTime<Utc>,
+}
+
+async fn list_users(
+    State(state): State<AppState>,
+    RootUser(_root): RootUser,
+) -> ApiResult<Json<Vec<serde_json::Value>>> {
+    let rows: Vec<AdminUserRow> = sqlx::query_as(
+        "SELECT id, username, display_name, is_root, is_disabled, totp_verified, last_seen_at, created_at
+         FROM users ORDER BY created_at DESC",
+    )
+    .fetch_all(&state.db)
+    .await?;
+
+    Ok(Json(
+        rows.into_iter()
+            .map(|u| {
+                serde_json::json!({
+                    "id": u.id,
+                    "username": u.username,
+                    "display_name": u.display_name,
+                    "is_root": u.is_root,
+                    "is_disabled": u.is_disabled,
+                    "totp_verified": u.totp_verified,
+                    "last_seen_at": u.last_seen_at,
+                    "created_at": u.created_at,
+                })
+            })
+            .collect(),
+    ))
+}
+
+#[derive(Deserialize)]
+struct AdminCreateUserRequest {
+    username: String,
+    #[serde(default)]
+    display_name: Option<String>,
+    password: String,
+}
+
+async fn create_user(
+    State(state): State<AppState>,
+    RootUser(root): RootUser,
+    Json(req): Json<AdminCreateUserRequest>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let username = validate_username(&req.username)?;
+    validate_password(&req.password)?;
+    let display_name = req
+        .display_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&username)
+        .to_string();
+
+    let exists: Option<(Uuid,)> =
+        sqlx::query_as("SELECT id FROM users WHERE LOWER(username) = LOWER($1)")
+            .bind(&username)
+            .fetch_optional(&state.db)
+            .await?;
+    if exists.is_some() {
+        return Err(ApiError::username_taken());
+    }
+
+    let id = Uuid::now_v7();
+    let hash = hash_password(&req.password)?;
+    let totp_secret = generate_totp_secret();
+
+    sqlx::query(
+        "INSERT INTO users (id, username, display_name, password_hash, is_root, totp_secret, totp_verified)
+         VALUES ($1, $2, $3, $4, FALSE, $5, FALSE)",
+    )
+    .bind(id)
+    .bind(&username)
+    .bind(&display_name)
+    .bind(&hash)
+    .bind(&totp_secret)
+    .execute(&state.db)
+    .await?;
+
+    record_audit(
+        &state.db,
+        Some(root.id),
+        "admin.user.create",
+        "user",
+        &id.to_string(),
+        serde_json::json!({ "username": username }),
+    )
+    .await;
+
+    Ok(Json(serde_json::json!({
+        "id": id,
+        "username": username,
+        "display_name": display_name,
+    })))
+}
+
+#[derive(Deserialize)]
+struct AdminUpdateUserRequest {
+    is_disabled: Option<bool>,
+    reset_totp: Option<bool>,
+    new_password: Option<String>,
+}
+
+async fn update_user(
+    State(state): State<AppState>,
+    RootUser(root): RootUser,
+    Path(user_id): Path<Uuid>,
+    Json(req): Json<AdminUpdateUserRequest>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let target: Option<(bool,)> = sqlx::query_as("SELECT is_root FROM users WHERE id = $1")
+        .bind(user_id)
+        .fetch_optional(&state.db)
+        .await?;
+    let (is_root,) = target.ok_or_else(|| ApiError::not_found("User not found"))?;
+
+    if let Some(disabled) = req.is_disabled {
+        if is_root && disabled {
+            return Err(ApiError::forbidden("Cannot disable the root account"));
+        }
+        sqlx::query("UPDATE users SET is_disabled = $1 WHERE id = $2")
+            .bind(disabled)
+            .bind(user_id)
+            .execute(&state.db)
+            .await?;
+        if disabled {
+            sqlx::query("UPDATE refresh_sessions SET revoked_at = NOW() WHERE user_id = $1")
+                .bind(user_id)
+                .execute(&state.db)
+                .await?;
+        }
+    }
+
+    if req.reset_totp == Some(true) {
+        let secret = generate_totp_secret();
+        sqlx::query("UPDATE users SET totp_secret = $1, totp_verified = FALSE WHERE id = $2")
+            .bind(&secret)
+            .bind(user_id)
+            .execute(&state.db)
+            .await?;
+    }
+
+    if let Some(pw) = req.new_password {
+        validate_password(&pw)?;
+        let hash = hash_password(&pw)?;
+        sqlx::query("UPDATE users SET password_hash = $1 WHERE id = $2")
+            .bind(&hash)
+            .bind(user_id)
+            .execute(&state.db)
+            .await?;
+    }
+
+    record_audit(
+        &state.db,
+        Some(root.id),
+        "admin.user.update",
+        "user",
+        &user_id.to_string(),
+        serde_json::json!({
+            "is_disabled": req.is_disabled,
+            "reset_totp": req.reset_totp,
+        }),
+    )
+    .await;
+
+    Ok(Json(serde_json::json!({ "status": "updated" })))
+}
+
+async fn delete_user(
+    State(state): State<AppState>,
+    RootUser(root): RootUser,
+    Path(user_id): Path<Uuid>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let target: Option<(bool,)> = sqlx::query_as("SELECT is_root FROM users WHERE id = $1")
+        .bind(user_id)
+        .fetch_optional(&state.db)
+        .await?;
+    let (is_root,) = target.ok_or_else(|| ApiError::not_found("User not found"))?;
+    if is_root {
+        return Err(ApiError::forbidden("Cannot delete the root account"));
+    }
+    sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(user_id)
+        .execute(&state.db)
+        .await?;
+    record_audit(
+        &state.db,
+        Some(root.id),
+        "admin.user.delete",
+        "user",
+        &user_id.to_string(),
+        serde_json::json!({}),
+    )
+    .await;
+    Ok(Json(serde_json::json!({ "status": "deleted" })))
+}
+
+#[derive(sqlx::FromRow)]
+struct InviteRow {
+    id: Uuid,
+    code_preview: String,
+    used_by: Option<Uuid>,
+    used_at: Option<chrono::DateTime<Utc>>,
+    expires_at: Option<chrono::DateTime<Utc>>,
+    created_at: chrono::DateTime<Utc>,
+}
+
+async fn list_invites(
+    State(state): State<AppState>,
+    RootUser(_root): RootUser,
+) -> ApiResult<Json<Vec<serde_json::Value>>> {
+    let rows: Vec<InviteRow> = sqlx::query_as(
+        "SELECT id, code_preview, used_by, used_at, expires_at, created_at
+         FROM invites ORDER BY created_at DESC LIMIT 100",
+    )
+    .fetch_all(&state.db)
+    .await?;
+
+    Ok(Json(
+        rows.into_iter()
+            .map(|i| {
+                serde_json::json!({
+                    "id": i.id,
+                    "code_preview": i.code_preview,
+                    "used_by": i.used_by,
+                    "used_at": i.used_at,
+                    "expires_at": i.expires_at,
+                    "created_at": i.created_at,
+                })
+            })
+            .collect(),
+    ))
+}
+
+#[derive(Deserialize, Default)]
+struct CreateInviteRequest {
+    expires_hours: Option<i64>,
+}
+
+async fn create_invite(
+    State(state): State<AppState>,
+    RootUser(root): RootUser,
+    req: Option<Json<CreateInviteRequest>>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let req = req.map(|Json(v)| v).unwrap_or_default();
+    let code = format!("SEIKA-{}", generate_random_token(12).to_ascii_uppercase());
+    let hash = sha256_hex(&code);
+    let preview = format!("{}…{}", &code[..10], &code[code.len() - 4..]);
+    let expires_at = req
+        .expires_hours
+        .filter(|h| *h > 0)
+        .map(|h| Utc::now() + Duration::hours(h));
+    let id = Uuid::now_v7();
+
+    sqlx::query(
+        "INSERT INTO invites (id, code_hash, code_preview, created_by, expires_at)
+         VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(id)
+    .bind(&hash)
+    .bind(&preview)
+    .bind(root.id)
+    .bind(expires_at)
+    .execute(&state.db)
+    .await?;
+
+    record_audit(
+        &state.db,
+        Some(root.id),
+        "admin.invite.create",
+        "invite",
+        &id.to_string(),
+        serde_json::json!({ "expires_at": expires_at }),
+    )
+    .await;
+
+    Ok(Json(serde_json::json!({
+        "id": id,
+        "code": code,
+        "code_preview": preview,
+        "expires_at": expires_at,
+    })))
+}
+
+async fn delete_invite(
+    State(state): State<AppState>,
+    RootUser(root): RootUser,
+    Path(invite_id): Path<Uuid>,
+) -> ApiResult<Json<serde_json::Value>> {
+    sqlx::query("DELETE FROM invites WHERE id = $1")
+        .bind(invite_id)
+        .execute(&state.db)
+        .await?;
+    record_audit(
+        &state.db,
+        Some(root.id),
+        "admin.invite.delete",
+        "invite",
+        &invite_id.to_string(),
+        serde_json::json!({}),
+    )
+    .await;
+    Ok(Json(serde_json::json!({ "status": "deleted" })))
+}
+
+async fn list_chats(
+    State(state): State<AppState>,
+    RootUser(_root): RootUser,
+) -> ApiResult<Json<Vec<serde_json::Value>>> {
+    let rows: Vec<(Uuid, String, Option<String>, String, i64, chrono::DateTime<Utc>)> =
+        sqlx::query_as(
+            "SELECT c.id, c.kind, c.name, c.governance_mode, COUNT(cm.user_id), c.created_at
+             FROM chats c
+             LEFT JOIN chat_members cm ON cm.chat_id = c.id
+             GROUP BY c.id
+             ORDER BY c.created_at DESC
+             LIMIT 100",
+        )
+        .fetch_all(&state.db)
+        .await?;
+
+    Ok(Json(
+        rows.into_iter()
+            .map(|(id, kind, name, gov, members, created_at)| {
+                serde_json::json!({
+                    "id": id,
+                    "kind": kind,
+                    "name": name,
+                    "governance_mode": gov,
+                    "member_count": members,
+                    "created_at": created_at,
+                })
+            })
+            .collect(),
+    ))
+}
+
+async fn delete_chat(
+    State(state): State<AppState>,
+    RootUser(root): RootUser,
+    Path(chat_id): Path<Uuid>,
+) -> ApiResult<Json<serde_json::Value>> {
+    sqlx::query("DELETE FROM chats WHERE id = $1")
+        .bind(chat_id)
+        .execute(&state.db)
+        .await?;
+    record_audit(
+        &state.db,
+        Some(root.id),
+        "admin.chat.delete",
+        "chat",
+        &chat_id.to_string(),
+        serde_json::json!({}),
+    )
+    .await;
+    Ok(Json(serde_json::json!({ "status": "deleted" })))
+}
+
+async fn list_bots(
+    State(state): State<AppState>,
+    RootUser(_root): RootUser,
+) -> ApiResult<Json<Vec<serde_json::Value>>> {
+    let rows: Vec<(Uuid, String, Uuid, Option<String>, chrono::DateTime<Utc>)> = sqlx::query_as(
+        "SELECT id, name, owner_id, outbound_webhook_url, created_at
+         FROM bots ORDER BY created_at DESC LIMIT 100",
+    )
+    .fetch_all(&state.db)
+    .await?;
+
+    Ok(Json(
+        rows.into_iter()
+            .map(|(id, name, owner_id, outbound, created_at)| {
+                serde_json::json!({
+                    "id": id,
+                    "name": name,
+                    "owner_id": owner_id,
+                    "outbound_webhook_url": outbound,
+                    "created_at": created_at,
+                })
+            })
+            .collect(),
+    ))
+}
+
+async fn delete_bot(
+    State(state): State<AppState>,
+    RootUser(root): RootUser,
+    Path(bot_id): Path<Uuid>,
+) -> ApiResult<Json<serde_json::Value>> {
+    sqlx::query("DELETE FROM bots WHERE id = $1")
+        .bind(bot_id)
+        .execute(&state.db)
+        .await?;
+    record_audit(
+        &state.db,
+        Some(root.id),
+        "admin.bot.delete",
+        "bot",
+        &bot_id.to_string(),
+        serde_json::json!({}),
+    )
+    .await;
+    Ok(Json(serde_json::json!({ "status": "deleted" })))
+}
+
+async fn list_audit(
+    State(state): State<AppState>,
+    RootUser(_root): RootUser,
+) -> ApiResult<Json<Vec<serde_json::Value>>> {
+    let rows: Vec<(
+        Uuid,
+        Option<Uuid>,
+        String,
+        String,
+        String,
+        serde_json::Value,
+        chrono::DateTime<Utc>,
+    )> = sqlx::query_as(
+        "SELECT id, actor_id, action, target_type, target_id, details, created_at
+         FROM audit_logs ORDER BY created_at DESC LIMIT 100",
+    )
+    .fetch_all(&state.db)
+    .await?;
+
+    Ok(Json(
+        rows.into_iter()
+            .map(
+                |(id, actor_id, action, target_type, target_id, details, created_at)| {
+                    serde_json::json!({
+                        "id": id,
+                        "actor_id": actor_id,
+                        "action": action,
+                        "target_type": target_type,
+                        "target_id": target_id,
+                        "details": details,
+                        "created_at": created_at,
+                    })
+                },
+            )
+            .collect(),
+    ))
+}

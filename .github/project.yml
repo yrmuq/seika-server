@@ -1,0 +1,19 @@
+profile: docker
+name: SeikaServer
+id: yrmuq.seika-server
+ecosystem: docker
+architectures: [x86_64]
+formats: [docker]
+versions: [VERSION, Cargo.toml, Cargo.lock]
+inputs:
+  - Dockerfile
+  - Cargo.toml
+  - Cargo.lock
+  - deploy/docker-compose.yml
+commands:
+  check: cargo test --locked && SEIKA_DOMAIN=example.invalid SEIKA_JWT_SECRET=test-jwt-secret-0123456789abcdef SEIKA_STORAGE_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef SEIKA_ROOT_PASSWORD=test-root-password POSTGRES_PASSWORD=test-pg-pass REDIS_PASSWORD=test-redis-pass LIVEKIT_API_KEY=devkey LIVEKIT_API_SECRET=devsecret0123456789abcdef01234567 docker compose -f deploy/docker-compose.yml config --quiet
+  test: bash packaging/image/smoke.sh "$IMAGE"
+docker:
+  license: GPL-3.0-or-later
+  variants:
+    default: Dockerfile

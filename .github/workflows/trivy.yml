@@ -1,0 +1,54 @@
+name: Trivy
+run-name: Trivy ${{ inputs.premerge && 'pre-merge' || 'scan' }} ${{ inputs.source_sha || github.sha }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Exact checkout SHA
+        type: string
+        required: true
+      premerge:
+        description: Enforce the stable release gate against the current dev head
+        type: boolean
+        default: true
+  schedule:
+    - cron: "0 9 * * 5"
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  trivy:
+    uses: yrmuq/.github/.github/workflows/trivy.yml@main
+    with:
+      source_sha: ${{ inputs.source_sha || github.sha }}
+      premerge: ${{ inputs.premerge || false }}
+      cargo: true
+  images:
+    uses: yrmuq/.github/.github/workflows/oci.yml@main
+    with:
+      mode: report
+      source: ${{ inputs.source_sha || github.sha }}
+      revision: main
+      version: scan
+  sarif:
+    if: github.event_name == 'schedule' && always()
+    needs: trivy
+    permissions:
+      contents: read
+      actions: read
+      security-events: write
+    uses: yrmuq/.github/.github/workflows/sarif.yml@main
+  sarif_amd64:
+    if: github.event_name == 'schedule' && needs.images.result == 'success'
+    needs: images
+    permissions:
+      contents: read
+      actions: read
+      security-events: write
+    uses: yrmuq/.github/.github/workflows/sarif.yml@main
+    with:
+      artifact: trivy-default-amd64
+      category: trivy-amd64

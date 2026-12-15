@@ -1,0 +1,17 @@
+# Module Map
+
+- `src/main.rs` — Entrypoint wiring PostgreSQL, Redis, storage, push, public HTTP/WS listener, isolated admin listener, and background workers (vote finalizer, file TTL janitor).
+- `src/config.rs` — Environment configuration loader and validator (domain, registration mode, security, storage, push, LiveKit, voting, webhooks).
+- `src/errors.rs` — Permanent `SEIKA-SRV-xxxx` error codes and JSON HTTP error responses.
+- `src/db.rs` — PostgreSQL pool, embedded SQL migrations, and `root` bootstrap.
+- `src/auth.rs` — Argon2id hashing, JWT minting/verification, RFC 6238 TOTP, sliding-window rate limiter, and brute-force lockout.
+- `src/storage.rs` — `StorageBackend` trait with AES-256-GCM encrypted local volume and SigV4 S3-compatible backend plus TTL cleanup.
+- `src/livekit.rs` — LiveKit JWT access token generator and screen-share quality preset definitions.
+- `src/push.rs` — `PushProvider` dispatcher supporting `websocket`, `ntfy`, and `firebase` (FCM).
+- `src/webhooks.rs` — SSRF-protected outbound HMAC-SHA256 webhook delivery for bot buttons and message events.
+- `src/ws.rs` — Real-time WebSocket hub with optional Redis pub/sub fan-out for multi-instance scaling.
+- `src/i18n.rs` — UTF-8 INI catalog loader (`languages/English.ini`, `languages/Russian.ini`) with BOM tolerance and English fallback.
+- `src/routes/` — REST v1 handlers (`health`, `auth`, `users`, `chats`, `votes`, `bots`, `calls`, `admin`).
+- `admin-ui/` — Standalone zero-bundler admin panel HTML/CSS/JS with live i18n and Light/Dark/System themes.
+- `migrations/0001_initial.sql` — Initial domain-agnostic PostgreSQL schema.
+- `deploy/` — Production `docker-compose.yml`, Caddyfile, and LiveKit configuration template.

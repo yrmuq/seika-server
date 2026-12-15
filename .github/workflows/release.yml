@@ -1,0 +1,36 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        type: choice
+        options: [minor, major, patch]
+        default: minor
+        required: true
+      fixes_only:
+        description: Confirm this manual patch contains only fixes
+        type: boolean
+        default: false
+  schedule:
+    - cron: "0 17 * * 5"
+
+permissions:
+  contents: write
+  actions: write
+  pull-requests: read
+  packages: write
+
+jobs:
+  release:
+    uses: yrmuq/.github/.github/workflows/docker-release.yml@main
+    permissions:
+      contents: write
+      actions: write
+      pull-requests: read
+      packages: write
+    with:
+      bump: ${{ github.event_name == 'schedule' && 'patch' || inputs.bump }}
+      fixes_only: ${{ inputs.fixes_only || false }}
+    secrets:
+      RELEASE_PUSH_TOKEN: ${{ secrets.SEIKA_RELEASE_TOKEN }}

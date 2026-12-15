@@ -1,0 +1,421 @@
+use axum::body::Body;
+use axum::extract::{Multipart, Path, Query, State};
+use axum::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
+use axum::http::{HeaderValue, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use chrono::{Duration, Utc};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::auth::{hash_password, verify_password};
+use crate::errors::{ApiError, ApiResult};
+use crate::routes::auth::validate_password;
+use crate::state::{AppState, AuthenticatedUser};
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/api/v1/users/me", get(get_me).patch(update_me))
+        .route("/api/v1/users/me/password", post(change_password))
+        .route("/api/v1/users/me/avatar", post(upload_my_avatar))
+        .route("/api/v1/users", get(list_users))
+        .route("/api/v1/users/{id}/avatar", get(get_user_avatar))
+        .route("/api/v1/files", post(upload_file))
+        .route("/api/v1/files/{id}", get(download_file))
+}
+
+#[derive(sqlx::FromRow, Serialize)]
+struct UserProfileRow {
+    id: Uuid,
+    username: String,
+    display_name: String,
+    avatar_key: Option<String>,
+    is_root: bool,
+    last_seen_at: chrono::DateTime<Utc>,
+}
+
+fn serialize_user(u: UserProfileRow, online: bool) -> serde_json::Value {
+    serde_json::json!({
+        "id": u.id,
+        "username": u.username,
+        "display_name": u.display_name,
+        "avatar_url": u.avatar_key.map(|_| format!("/api/v1/users/{}/avatar", u.id)),
+        "is_root": u.is_root,
+        "online": online,
+        "last_seen_at": u.last_seen_at,
+    })
+}
+
+async fn get_me(
+    State(state): State<AppState>,
+    AuthenticatedUser(auth): AuthenticatedUser,
+) -> ApiResult<Json<serde_json::Value>> {
+    let row: UserProfileRow = sqlx::query_as(
+        "SELECT id, username, display_name, avatar_key, is_root, last_seen_at
+         FROM users WHERE id = $1",
+    )
+    .bind(auth.id)
+    .fetch_one(&state.db)
+    .await?;
+    let online = state.ws.is_online(row.id);
+    Ok(Json(serialize_user(row, online)))
+}
+
+#[derive(Deserialize)]
+struct UpdateMeRequest {
+    display_name: String,
+}
+
+async fn update_me(
+    State(state): State<AppState>,
+    AuthenticatedUser(auth): AuthenticatedUser,
+    Json(req): Json<UpdateMeRequest>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let name = req.display_name.trim();
+    if name.is_empty() || name.len() > 64 {
+        return Err(ApiError::validation("display_name must be 1..64 characters"));
+    }
+    sqlx::query("UPDATE users SET display_name = $1 WHERE id = $2")
+        .bind(name)
+        .bind(auth.id)
+        .execute(&state.db)
+        .await?;
+    get_me(State(state), AuthenticatedUser(auth)).await
+}
+
+#[derive(Deserialize)]
+struct ChangePasswordRequest {
+    current_password: String,
+    new_password: String,
+}
+
+async fn change_password(
+    State(state): State<AppState>,
+    AuthenticatedUser(auth): AuthenticatedUser,
+    Json(req): Json<ChangePasswordRequest>,
+) -> ApiResult<Json<serde_json::Value>> {
+    validate_password(&req.new_password)?;
+    let (current_hash,): (String,) =
+        sqlx::query_as("SELECT password_hash FROM users WHERE id = $1")
+            .bind(auth.id)
+            .fetch_one(&state.db)
+            .await?;
+
+    if !verify_password(&req.current_password, &current_hash) {
+        return Err(ApiError::bad_credentials("Current password is incorrect"));
+    }
+
+    let new_hash = hash_password(&req.new_password)?;
+    sqlx::query("UPDATE users SET password_hash = $1 WHERE id = $2")
+        .bind(&new_hash)
+        .bind(auth.id)
+        .execute(&state.db)
+        .await?;
+
+    // Revoke existing refresh sessions on password change
+    sqlx::query("UPDATE refresh_sessions SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL")
+        .bind(auth.id)
+        .execute(&state.db)
+        .await?;
+
+    Ok(Json(serde_json::json!({ "status": "password_updated" })))
+}
+
+async fn upload_my_avatar(
+    State(state): State<AppState>,
+    AuthenticatedUser(auth): AuthenticatedUser,
+    mut multipart: Multipart,
+) -> ApiResult<Json<serde_json::Value>> {
+    let (data, _ct) = read_avatar_upload(&mut multipart).await?;
+    let key = format!("avatars/user-{}-{}.img", auth.id, Uuid::now_v7());
+    state.storage.put(&key, &data).await?;
+
+    let old_key: Option<(Option<String>,)> =
+        sqlx::query_as("SELECT avatar_key FROM users WHERE id = $1")
+            .bind(auth.id)
+            .fetch_optional(&state.db)
+            .await?;
+
+    sqlx::query("UPDATE users SET avatar_key = $1 WHERE id = $2")
+        .bind(&key)
+        .bind(auth.id)
+        .execute(&state.db)
+        .await?;
+
+    if let Some((Some(old),)) = old_key {
+        let _ = state.storage.delete(&old).await;
+    }
+
+    Ok(Json(serde_json::json!({
+        "avatar_url": format!("/api/v1/users/{}/avatar", auth.id)
+    })))
+}
+
+async fn get_user_avatar(
+    State(state): State<AppState>,
+    AuthenticatedUser(_auth): AuthenticatedUser,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Response<Body>> {
+    let row: Option<(Option<String>,)> =
+        sqlx::query_as("SELECT avatar_key FROM users WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&state.db)
+            .await?;
+    let key = row
+        .and_then(|(k,)| k)
+        .ok_or_else(|| ApiError::not_found("User avatar not found"))?;
+    let bytes = state.storage.get(&key).await?;
+    let ct = detect_image_mime(&bytes);
+    Response::builder()
+        .header(CONTENT_TYPE, ct)
+        .body(Body::from(bytes))
+        .map_err(|_| ApiError::internal("Failed to build avatar response"))
+}
+
+#[derive(Deserialize)]
+struct SearchQuery {
+    #[serde(default)]
+    q: String,
+}
+
+async fn list_users(
+    State(state): State<AppState>,
+    AuthenticatedUser(_auth): AuthenticatedUser,
+    Query(query): Query<SearchQuery>,
+) -> ApiResult<Json<Vec<serde_json::Value>>> {
+    let pattern = format!("%{}%", query.q.trim());
+    let rows: Vec<UserProfileRow> = sqlx::query_as(
+        "SELECT id, username, display_name, avatar_key, is_root, last_seen_at
+         FROM users
+         WHERE is_disabled = FALSE
+           AND (username ILIKE $1 OR display_name ILIKE $1)
+         ORDER BY username ASC
+         LIMIT 100",
+    )
+    .bind(&pattern)
+    .fetch_all(&state.db)
+    .await?;
+
+    let list = rows
+        .into_iter()
+        .map(|u| {
+            let online = state.ws.is_online(u.id);
+            serialize_user(u, online)
+        })
+        .collect();
+    Ok(Json(list))
+}
+
+async fn upload_file(
+    State(state): State<AppState>,
+    AuthenticatedUser(auth): AuthenticatedUser,
+    mut multipart: Multipart,
+) -> ApiResult<Json<serde_json::Value>> {
+    let mut chat_id: Option<Uuid> = None;
+    let mut file_bytes: Option<Vec<u8>> = None;
+    let mut filename = String::from("upload.bin");
+    let mut content_type = String::from("application/octet-stream");
+
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| ApiError::file_rejected(format!("Multipart error: {e}")))?
+    {
+        match field.name() {
+            Some("chat_id") => {
+                let text = field
+                    .text()
+                    .await
+                    .map_err(|_| ApiError::validation("Invalid chat_id"))?;
+                if !text.trim().is_empty() {
+                    chat_id = Some(
+                        Uuid::parse_str(text.trim())
+                            .map_err(|_| ApiError::validation("Invalid chat_id UUID"))?,
+                    );
+                }
+            }
+            Some("file") => {
+                if let Some(name) = field.file_name() {
+                    filename = sanitize_filename(name);
+                }
+                if let Some(ct) = field.content_type() {
+                    content_type = ct.to_string();
+                } else {
+                    content_type = mime_guess::from_path(&filename)
+                        .first_or_octet_stream()
+                        .to_string();
+                }
+                let data = field
+                    .bytes()
+                    .await
+                    .map_err(|e| ApiError::file_rejected(format!("Upload read failed: {e}")))?;
+                if data.len() > state.config.max_file_size_bytes() {
+                    return Err(ApiError::file_rejected(format!(
+                        "File exceeds MAX_FILE_SIZE_MB ({} MB)",
+                        state.config.max_file_size_mb
+                    )));
+                }
+                file_bytes = Some(data.to_vec());
+            }
+            _ => {}
+        }
+    }
+
+    let bytes = file_bytes.ok_or_else(|| ApiError::validation("Missing 'file' multipart field"))?;
+
+    if let Some(cid) = chat_id {
+        let member: Option<(Uuid,)> = sqlx::query_as(
+            "SELECT user_id FROM chat_members WHERE chat_id = $1 AND user_id = $2",
+        )
+        .bind(cid)
+        .bind(auth.id)
+        .fetch_optional(&state.db)
+        .await?;
+        if member.is_none() {
+            return Err(ApiError::forbidden("Not a member of the target chat"));
+        }
+    }
+
+    let file_id = Uuid::now_v7();
+    let storage_key = format!("files/{file_id}");
+    state.storage.put(&storage_key, &bytes).await?;
+
+    let expires_at = if state.config.file_ttl_days > 0 {
+        Some(Utc::now() + Duration::days(state.config.file_ttl_days as i64))
+    } else {
+        None
+    };
+
+    sqlx::query(
+        "INSERT INTO files (id, uploader_id, chat_id, storage_key, filename, content_type, size_bytes, expires_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+    )
+    .bind(file_id)
+    .bind(auth.id)
+    .bind(chat_id)
+    .bind(&storage_key)
+    .bind(&filename)
+    .bind(&content_type)
+    .bind(bytes.len() as i64)
+    .bind(expires_at)
+    .execute(&state.db)
+    .await?;
+
+    Ok(Json(serde_json::json!({
+        "id": file_id,
+        "filename": filename,
+        "content_type": content_type,
+        "size_bytes": bytes.len(),
+        "url": format!("/api/v1/files/{file_id}"),
+        "expires_at": expires_at,
+    })))
+}
+
+#[derive(sqlx::FromRow)]
+struct FileRow {
+    uploader_id: Option<Uuid>,
+    chat_id: Option<Uuid>,
+    storage_key: String,
+    filename: String,
+    content_type: String,
+}
+
+async fn download_file(
+    State(state): State<AppState>,
+    AuthenticatedUser(auth): AuthenticatedUser,
+    Path(file_id): Path<Uuid>,
+) -> ApiResult<Response<Body>> {
+    let row: FileRow = sqlx::query_as(
+        "SELECT uploader_id, chat_id, storage_key, filename, content_type
+         FROM files WHERE id = $1 AND (expires_at IS NULL OR expires_at > NOW())",
+    )
+    .bind(file_id)
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or_else(|| ApiError::not_found("File not found or expired"))?;
+
+    if let Some(cid) = row.chat_id {
+        let member: Option<(Uuid,)> = sqlx::query_as(
+            "SELECT user_id FROM chat_members WHERE chat_id = $1 AND user_id = $2",
+        )
+        .bind(cid)
+        .bind(auth.id)
+        .fetch_optional(&state.db)
+        .await?;
+        if member.is_none() && !auth.is_root {
+            return Err(ApiError::forbidden("Not allowed to access this chat file"));
+        }
+    } else if row.uploader_id != Some(auth.id) && !auth.is_root {
+        return Err(ApiError::forbidden("Not allowed to access this file"));
+    }
+
+    let bytes = state.storage.get(&row.storage_key).await?;
+    let disp = format!("attachment; filename=\"{}\"", sanitize_filename(&row.filename));
+    Response::builder()
+        .header(
+            CONTENT_TYPE,
+            HeaderValue::from_str(&row.content_type)
+                .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
+        )
+        .header(
+            CONTENT_DISPOSITION,
+            HeaderValue::from_str(&disp)
+                .unwrap_or_else(|_| HeaderValue::from_static("attachment")),
+        )
+        .body(Body::from(bytes))
+        .map_err(|_| ApiError::internal("Failed to build file response"))
+}
+
+pub async fn read_avatar_upload(multipart: &mut Multipart) -> ApiResult<(Vec<u8>, &'static str)> {
+    const MAX_AVATAR_BYTES: usize = 5 * 1024 * 1024;
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| ApiError::file_rejected(format!("Avatar upload error: {e}")))?
+    {
+        if field.name() == Some("avatar") || field.name() == Some("file") {
+            let data = field
+                .bytes()
+                .await
+                .map_err(|e| ApiError::file_rejected(format!("Avatar read failed: {e}")))?;
+            if data.is_empty() || data.len() > MAX_AVATAR_BYTES {
+                return Err(ApiError::file_rejected("Avatar must be 1 byte..5 MB"));
+            }
+            let mime = detect_image_mime(&data);
+            if mime == "application/octet-stream" {
+                return Err(ApiError::file_rejected(
+                    "Avatar must be a PNG, JPEG, WebP, or GIF image",
+                ));
+            }
+            return Ok((data.to_vec(), mime));
+        }
+    }
+    Err(ApiError::validation("Missing 'avatar' multipart field"))
+}
+
+pub fn detect_image_mime(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "image/png"
+    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        "image/jpeg"
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "image/webp"
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        "image/gif"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+fn sanitize_filename(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .filter(|c| !matches!(c, '/' | '\\' | '"' | '\r' | '\n' | '\0'))
+        .take(160)
+        .collect();
+    if cleaned.is_empty() {
+        "file.bin".to_string()
+    } else {
+        cleaned
+    }
+}

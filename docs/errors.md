@@ -1,0 +1,31 @@
+# Error Codes
+
+| Code | Meaning / Cause |
+|---|---|
+| `SEIKA-SRV-1001` | Invalid username, password, or malformed authentication payload. |
+| `SEIKA-SRV-1002` | Account is disabled, banned, or temporarily locked due to failed login attempts. |
+| `SEIKA-SRV-1003` | Registration is disabled by server policy (`REGISTRATION_MODE=disabled`). |
+| `SEIKA-SRV-1004` | Valid one-time invite code is required for registration (`REGISTRATION_MODE=invite`). |
+| `SEIKA-SRV-1005` | Username is already registered. |
+| `SEIKA-SRV-1006` | Invalid, expired, or revoked access or refresh token. |
+| `SEIKA-SRV-1007` | Invalid or expired TOTP verification code. |
+| `SEIKA-SRV-1008` | TOTP enrollment or verification is required before accessing protected endpoints. |
+| `SEIKA-SRV-1009` | Access denied: `root` administrator privileges required. |
+| `SEIKA-SRV-1010` | Rate limit exceeded for this IP address or account. |
+| `SEIKA-SRV-2001` | Requested user, chat, message, bot, vote, or file was not found. |
+| `SEIKA-SRV-2002` | Forbidden action for current chat membership or governance role. |
+| `SEIKA-SRV-2003` | Invalid group governance transition or creator leave attempt without valid successor/conversion. |
+| `SEIKA-SRV-2004` | Selected ownership successor has not been active within `OWNER_TRANSFER_ACTIVE_DAYS`. |
+| `SEIKA-SRV-2005` | Member has not met `VOTE_MIN_MEMBERSHIP_HOURS` requirement to initiate a group vote. |
+| `SEIKA-SRV-2006` | Vote is already closed, duplicate active vote exists, or invalid option submitted. |
+| `SEIKA-SRV-2007` | Direct mutation is forbidden in a communist-mode group; initiate a vote instead. |
+| `SEIKA-SRV-3001` | Uploaded file or avatar exceeds `MAX_FILE_SIZE_MB` or has an unsupported format. |
+| `SEIKA-SRV-3002` | Storage backend read, write, encryption, or deletion failure. |
+| `SEIKA-SRV-4001` | Invalid or revoked bot webhook token. |
+| `SEIKA-SRV-4002` | Bot is not permitted to post in the target chat. |
+| `SEIKA-SRV-4003` | Outbound webhook target blocked by SSRF protection (`WEBHOOK_ALLOWED_PRIVATE_HOSTS`). |
+| `SEIKA-SRV-4004` | Outbound webhook delivery failed or returned an invalid response. |
+| `SEIKA-SRV-5001` | Call session error or LiveKit token generation failure. |
+| `SEIKA-SRV-5002` | Push notification dispatch failed for the configured transport. |
+| `SEIKA-SRV-9001` | Validation error in request payload or query parameters. |
+| `SEIKA-SRV-9002` | Internal database or unexpected server error. |

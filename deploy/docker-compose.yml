@@ -1,0 +1,157 @@
+services:
+  seika-server:
+    image: ghcr.io/yrmuq/seika-server:${APP_TAG:-latest}
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      livekit:
+        condition: service_started
+    environment:
+      SEIKA_DOMAIN: ${SEIKA_DOMAIN:?Set SEIKA_DOMAIN in .env}
+      DATABASE_URL: postgres://seika:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@postgres:5432/seika
+      REDIS_URL: redis://:${REDIS_PASSWORD:?Set REDIS_PASSWORD}@redis:6379/0
+      SEIKA_JWT_SECRET: ${SEIKA_JWT_SECRET:?Set SEIKA_JWT_SECRET (min 32 chars)}
+      SEIKA_STORAGE_KEY: ${SEIKA_STORAGE_KEY:?Set SEIKA_STORAGE_KEY (64 hex chars)}
+      STORAGE_BACKEND: ${STORAGE_BACKEND:-local}
+      STORAGE_LOCAL_DIR: /data/storage
+      S3_ENDPOINT: ${S3_ENDPOINT:-}
+      S3_BUCKET: ${S3_BUCKET:-}
+      S3_REGION: ${S3_REGION:-us-east-1}
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY:-}
+      S3_SECRET_KEY: ${S3_SECRET_KEY:-}
+      MAX_FILE_SIZE_MB: ${MAX_FILE_SIZE_MB:-100}
+      FILE_TTL_DAYS: ${FILE_TTL_DAYS:-0}
+      REGISTRATION_MODE: ${REGISTRATION_MODE:-invite}
+      SEIKA_ROOT_USERNAME: ${SEIKA_ROOT_USERNAME:-root}
+      SEIKA_ROOT_PASSWORD: ${SEIKA_ROOT_PASSWORD:-}
+      LIVEKIT_API_KEY: ${LIVEKIT_API_KEY:?Set LIVEKIT_API_KEY}
+      LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET:?Set LIVEKIT_API_SECRET}
+      LIVEKIT_PUBLIC_URL: ${LIVEKIT_PUBLIC_URL:-wss://${SEIKA_DOMAIN}/rtc}
+      VOTE_MIN_MEMBERSHIP_HOURS: ${VOTE_MIN_MEMBERSHIP_HOURS:-24}
+      VOTE_DURATION_HOURS: ${VOTE_DURATION_HOURS:-24}
+      OWNER_TRANSFER_ACTIVE_DAYS: ${OWNER_TRANSFER_ACTIVE_DAYS:-2}
+      WEBHOOK_ALLOWED_PRIVATE_HOSTS: ${WEBHOOK_ALLOWED_PRIVATE_HOSTS:-}
+      NTFY_URL: ${NTFY_URL:-}
+      NTFY_TOKEN: ${NTFY_TOKEN:-}
+      FCM_SERVER_KEY: ${FCM_SERVER_KEY:-}
+      RATE_LIMIT_PER_MINUTE: ${RATE_LIMIT_PER_MINUTE:-180}
+      LOGIN_LOCKOUT_ATTEMPTS: ${LOGIN_LOCKOUT_ATTEMPTS:-8}
+      LOGIN_LOCKOUT_SECONDS: ${LOGIN_LOCKOUT_SECONDS:-900}
+      RUST_LOG: ${RUST_LOG:-info}
+    ports:
+      # Isolated admin UI/API listener — bound to localhost or VPN interface by default
+      - "${ADMIN_HOST_BIND:-127.0.0.1}:8081:8081"
+    volumes:
+      - seika_storage:/data/storage
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - seika_internal
+
+  postgres:
+    image: postgres:18-alpine@sha256:160c9d77c84f677c94b26bd4756374f9e5a482a2d225b727776e4d8ad864bf58
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: seika
+      POSTGRES_USER: seika
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
+    volumes:
+      - seika_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U seika -d seika"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - seika_internal
+
+  redis:
+    image: redis:8-alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2
+    restart: unless-stopped
+    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:?Set REDIS_PASSWORD}", "--appendonly", "yes"]
+    volumes:
+      - seika_redis:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD}", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - seika_internal
+
+  livekit:
+    image: livekit/livekit-server:v1.10.1@sha256:698a13999b4b2285866a32903724884b1e10c03259526391d9b3a72d9b73bbb4
+    restart: unless-stopped
+    depends_on:
+      redis:
+        condition: service_healthy
+    command:
+      - "--config"
+      - "/etc/livekit.yaml"
+      - "--keys"
+      - "${LIVEKIT_API_KEY:?Set LIVEKIT_API_KEY}: ${LIVEKIT_API_SECRET:?Set LIVEKIT_API_SECRET}"
+    environment:
+      LIVEKIT_REDIS_PASSWORD: ${REDIS_PASSWORD}
+    volumes:
+      - ./livekit/livekit.yaml:/etc/livekit.yaml:ro
+    ports:
+      - "7881:7881/tcp"
+      - "7882:7882/udp"
+      - "50000-50200:50000-50200/udp"
+    networks:
+      - seika_internal
+
+  caddy:
+    image: caddy:2.11-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+    restart: unless-stopped
+    depends_on:
+      - seika-server
+      - livekit
+    environment:
+      SEIKA_DOMAIN: ${SEIKA_DOMAIN:?Set SEIKA_DOMAIN}
+      ADMIN_PUBLIC_SITE: ${ADMIN_PUBLIC_SITE:-:0}
+      ADMIN_IP_ALLOWLIST: ${ADMIN_IP_ALLOWLIST:-127.0.0.1/32 ::1/128}
+    ports:
+      - "80:80/tcp"
+      - "443:443/tcp"
+      - "443:443/udp"
+    volumes:
+      - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - seika_caddy_data:/data
+      - seika_caddy_config:/config
+    networks:
+      - seika_internal
+
+  ntfy:
+    image: binwiederhier/ntfy:v2.21.0@sha256:2b9e12d56a538f4402da51328eeca02696c4b207ab7fbe031c27e51a22ca9b86
+    profiles: ["ntfy"]
+    restart: unless-stopped
+    command: ["serve"]
+    environment:
+      NTFY_BASE_URL: https://${SEIKA_DOMAIN}/ntfy
+      NTFY_BEHIND_PROXY: "true"
+      NTFY_CACHE_FILE: /var/cache/ntfy/cache.db
+    volumes:
+      - seika_ntfy_cache:/var/cache/ntfy
+    networks:
+      - seika_internal
+
+volumes:
+  seika_storage:
+  seika_pgdata:
+  seika_redis:
+  seika_caddy_data:
+  seika_caddy_config:
+  seika_ntfy_cache:
+
+networks:
+  seika_internal:
+    driver: bridge
