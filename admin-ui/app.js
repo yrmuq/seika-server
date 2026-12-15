@@ -324,12 +324,22 @@ document.getElementById("login-form").addEventListener("submit", async (e) => {
   document.getElementById("login-form").classList.add("hidden");
   document.getElementById("totp-form").classList.remove("hidden");
   const setupBox = document.getElementById("totp-setup-box");
+  const qrWrap = document.getElementById("totp-qr-wrap");
+  const qrImg = document.getElementById("totp-qr-img");
   if (data.totp_secret) {
     setupBox.classList.remove("hidden");
     document.getElementById("totp-secret-text").textContent = data.totp_secret;
-    document.getElementById("totp-uri-text").textContent = data.totp_uri || "";
+    if (data.totp_qr_svg) {
+      qrImg.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(data.totp_qr_svg)}`;
+      qrWrap.classList.remove("hidden");
+    } else {
+      qrImg.removeAttribute("src");
+      qrWrap.classList.add("hidden");
+    }
   } else {
     setupBox.classList.add("hidden");
+    qrImg.removeAttribute("src");
+    qrWrap.classList.add("hidden");
   }
 });
 
@@ -374,6 +384,17 @@ document.getElementById("create-invite-form").addEventListener("submit", async (
   document.getElementById("new-invite-code").textContent = data.code;
   document.getElementById("new-invite-box").classList.remove("hidden");
   await renderInvites();
+});
+
+document.getElementById("btn-copy-totp").addEventListener("click", async () => {
+  const secret = document.getElementById("totp-secret-text").textContent;
+  if (!secret) return;
+  await navigator.clipboard.writeText(secret);
+  const btn = document.getElementById("btn-copy-totp");
+  btn.textContent = t(41);
+  setTimeout(() => {
+    btn.textContent = t(40);
+  }, 1500);
 });
 
 document.getElementById("btn-copy-invite").addEventListener("click", async () => {

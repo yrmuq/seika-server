@@ -51,8 +51,13 @@
         <h2 data-i18n="6">TOTP Verification</h2>
         <div id="totp-setup-box" class="secret-box hidden">
           <p data-i18n="8">Scan or copy this TOTP secret into your authenticator app</p>
-          <code id="totp-secret-text"></code>
-          <code id="totp-uri-text" class="small-code"></code>
+          <div id="totp-qr-wrap" class="qr-wrap hidden">
+            <img id="totp-qr-img" alt="TOTP QR code" width="220" height="220" />
+          </div>
+          <div class="copy-row">
+            <code id="totp-secret-text"></code>
+            <button id="btn-copy-totp" type="button" class="btn secondary small" data-i18n="40">Copy</button>
+          </div>
         </div>
         <label>
           <span data-i18n="7">Enter 6-digit authenticator code</span>

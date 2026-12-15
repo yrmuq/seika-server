@@ -76,6 +76,18 @@ pub fn build_totp_uri(secret: &str, username: &str, issuer: &str) -> String {
     )
 }
 
+pub fn render_totp_qr_svg(uri: &str) -> Option<String> {
+    let code = qrcode::QrCode::new(uri.as_bytes()).ok()?;
+    let svg = code
+        .render::<qrcode::render::svg::Color>()
+        .min_dimensions(220, 220)
+        .quiet_zone(true)
+        .dark_color(qrcode::render::svg::Color("#000000"))
+        .light_color(qrcode::render::svg::Color("#ffffff"))
+        .build();
+    Some(svg)
+}
+
 pub fn totp_code_at(secret: &str, unix_secs: u64) -> Option<u32> {
     let key = BASE32_NOPAD
         .decode(secret.trim().to_ascii_uppercase().as_bytes())

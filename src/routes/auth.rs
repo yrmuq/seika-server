@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 use crate::auth::{
     build_totp_uri, decode_jwt, generate_random_token, generate_totp_secret, hash_password,
-    mint_jwt, sha256_hex, verify_password, verify_totp_code,
+    mint_jwt, render_totp_qr_svg, sha256_hex, verify_password, verify_totp_code,
 };
 use crate::config::RegistrationMode;
 use crate::db::record_audit;
@@ -48,6 +48,8 @@ struct AuthChallengeResponse {
     totp_secret: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     totp_uri: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    totp_qr_svg: Option<String>,
 }
 
 async fn register(
@@ -145,12 +147,14 @@ async fn register(
 
     let challenge_token = mint_jwt(&state.config.jwt_secret, user_id, false, false, "challenge", 600)?;
     let totp_uri = build_totp_uri(&totp_secret, &username, &state.config.domain);
+    let totp_qr_svg = render_totp_qr_svg(&totp_uri);
 
     Ok(Json(AuthChallengeResponse {
         status: "totp_setup_required",
         challenge_token,
         totp_secret: Some(totp_secret),
         totp_uri: Some(totp_uri),
+        totp_qr_svg,
     }))
 }
 
@@ -213,11 +217,13 @@ async fn login(
 
     if !user.totp_verified {
         let uri = build_totp_uri(&user.totp_secret, &user.username, &state.config.domain);
+        let qr_svg = render_totp_qr_svg(&uri);
         Ok(Json(AuthChallengeResponse {
             status: "totp_setup_required",
             challenge_token,
             totp_secret: Some(user.totp_secret),
             totp_uri: Some(uri),
+            totp_qr_svg: qr_svg,
         }))
     } else {
         Ok(Json(AuthChallengeResponse {
@@ -225,6 +231,7 @@ async fn login(
             challenge_token,
             totp_secret: None,
             totp_uri: None,
+            totp_qr_svg: None,
         }))
     }
 }

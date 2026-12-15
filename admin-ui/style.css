@@ -142,6 +142,15 @@ th { color: var(--muted); font-weight: 600; }
   gap: 0.5rem;
 }
 .secret-box code { word-break: break-all; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.qr-wrap {
+  display: flex;
+  justify-content: center;
+  padding: 0.75rem;
+  background: #ffffff;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+}
+.qr-wrap img { display: block; width: 220px; height: 220px; image-rendering: pixelated; }
 .small-code { font-size: 0.78rem; color: var(--muted); }
 .copy-row { display: flex; gap: 0.5rem; align-items: center; justify-content: space-between; }
 

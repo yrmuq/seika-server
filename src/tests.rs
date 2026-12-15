@@ -3,8 +3,8 @@ use std::net::IpAddr;
 use std::path::PathBuf;
 
 use crate::auth::{
-    SecurityGuard, build_totp_uri, generate_totp_secret, hash_password, totp_code_at,
-    verify_password, verify_totp_at,
+    SecurityGuard, build_totp_uri, generate_totp_secret, hash_password, render_totp_qr_svg,
+    totp_code_at, verify_password, verify_totp_at,
 };
 use crate::config::{RegistrationMode, StorageMode};
 use crate::i18n::{Catalog, load_safe_catalog_file};
@@ -31,6 +31,9 @@ fn totp_generation_and_window_verification() {
 
     let uri = build_totp_uri(&secret, "alice", "chat.example.com");
     assert!(uri.starts_with("otpauth://totp/chat.example.com:alice?secret="));
+    let svg = render_totp_qr_svg(&uri).expect("qr svg");
+    assert!(svg.contains("<svg"));
+    assert!(svg.contains("</svg>"));
 }
 
 #[test]
