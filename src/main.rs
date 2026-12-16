@@ -107,6 +107,7 @@ async fn main() {
         loop {
             tick.tick().await;
             routes::votes::finalize_expired_votes(&worker_state).await;
+            routes::calls::finalize_idle_solo_calls(&worker_state).await;
             cleanup_expired_files(&worker_state).await;
         }
     });
@@ -129,8 +130,10 @@ async fn main() {
         "seika-server listening"
     );
 
-    let public_srv = axum::serve(public_listener, public_app).with_graceful_shutdown(shutdown_signal());
-    let admin_srv = axum::serve(admin_listener, admin_app).with_graceful_shutdown(shutdown_signal());
+    let public_srv =
+        axum::serve(public_listener, public_app).with_graceful_shutdown(shutdown_signal());
+    let admin_srv =
+        axum::serve(admin_listener, admin_app).with_graceful_shutdown(shutdown_signal());
 
     if let Err(e) = tokio::try_join!(public_srv, admin_srv) {
         tracing::error!(error = %e, "server error");

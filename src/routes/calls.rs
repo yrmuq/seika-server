@@ -77,11 +77,10 @@ async fn start_or_join_call(
 ) -> ApiResult<Json<serde_json::Value>> {
     require_membership(&state.db, chat_id, auth.id).await?;
 
-    let (display_name,): (String,) =
-        sqlx::query_as("SELECT display_name FROM users WHERE id = $1")
-            .bind(auth.id)
-            .fetch_one(&state.db)
-            .await?;
+    let (display_name,): (String,) = sqlx::query_as("SELECT display_name FROM users WHERE id = $1")
+        .bind(auth.id)
+        .fetch_one(&state.db)
+        .await?;
 
     let existing: Option<CallRow> = sqlx::query_as(
         "SELECT id, room_name, e2ee_key_b64, started_by, started_at
@@ -143,7 +142,11 @@ async fn start_or_join_call(
 
     let members = chat_member_ids(&state.db, chat_id).await?;
     if newly_started {
-        let others: Vec<Uuid> = members.iter().copied().filter(|id| *id != auth.id).collect();
+        let others: Vec<Uuid> = members
+            .iter()
+            .copied()
+            .filter(|id| *id != auth.id)
+            .collect();
         state
             .ws
             .broadcast_to(
@@ -223,13 +226,11 @@ async fn leave_call(
         return Ok(Json(serde_json::json!({ "status": "no_active_call" })));
     };
 
-    sqlx::query(
-        "UPDATE call_participants SET left_at = NOW() WHERE call_id = $1 AND user_id = $2",
-    )
-    .bind(call_id)
-    .bind(auth.id)
-    .execute(&state.db)
-    .await?;
+    sqlx::query("UPDATE call_participants SET left_at = NOW() WHERE call_id = $1 AND user_id = $2")
+        .bind(call_id)
+        .bind(auth.id)
+        .execute(&state.db)
+        .await?;
 
     let (active_count,): (i64,) = sqlx::query_as(
         "SELECT COUNT(*) FROM call_participants WHERE call_id = $1 AND left_at IS NULL",
@@ -268,4 +269,51 @@ async fn leave_call(
     }
 
     Ok(Json(serde_json::json!({ "status": "left" })))
+}
+
+/// Automatically closes active calls where <= 1 participant has remained alone for 30+ minutes.
+pub async fn finalize_idle_solo_calls(state: &AppState) {
+    let rows: Result<Vec<(Uuid, Uuid)>, _> = sqlx::query_as(
+        "SELECT c.id, c.chat_id
+         FROM calls c
+         WHERE c.active = TRUE
+           AND (SELECT COUNT(*) FROM call_participants cp
+                WHERE cp.call_id = c.id AND cp.left_at IS NULL) <= 1
+           AND GREATEST(
+                 c.started_at,
+                 COALESCE((SELECT MAX(cp.joined_at) FROM call_participants cp WHERE cp.call_id = c.id), c.started_at),
+                 COALESCE((SELECT MAX(cp.left_at) FROM call_participants cp WHERE cp.call_id = c.id), c.started_at)
+               ) <= NOW() - INTERVAL '30 minutes'",
+    )
+    .fetch_all(&state.db)
+    .await;
+
+    let Ok(expired) = rows else {
+        return;
+    };
+
+    for (call_id, chat_id) in expired {
+        let _ = sqlx::query(
+            "UPDATE call_participants SET left_at = NOW() WHERE call_id = $1 AND left_at IS NULL",
+        )
+        .bind(call_id)
+        .execute(&state.db)
+        .await;
+
+        let _ = sqlx::query("UPDATE calls SET active = FALSE, ended_at = NOW() WHERE id = $1")
+            .bind(call_id)
+            .execute(&state.db)
+            .await;
+
+        if let Ok(members) = chat_member_ids(&state.db, chat_id).await {
+            state
+                .ws
+                .broadcast_to(
+                    &members,
+                    "call.ended",
+                    serde_json::json!({ "call_id": call_id, "chat_id": chat_id, "reason": "solo_timeout" }),
+                )
+                .await;
+        }
+    }
 }
