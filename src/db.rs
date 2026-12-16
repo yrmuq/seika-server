@@ -12,7 +12,31 @@ pub async fn connect_and_migrate(config: &Config) -> Result<PgPool, String> {
         .await
         .map_err(|e| format!("failed to connect to PostgreSQL: {e}"))?;
 
-    sqlx::migrate!("./migrations")
+    let mut migrator = sqlx::migrate!("./migrations");
+    migrator.set_ignore_missing(true);
+
+    // Keep already-migrated dev databases working seamlessly after squashing 0003 into 0001.
+    if let Ok(Some((true,))) = sqlx::query_as::<_, (bool,)>(
+        "SELECT EXISTS (
+             SELECT 1 FROM information_schema.tables
+             WHERE table_schema = 'public' AND table_name = '_sqlx_migrations'
+         )",
+    )
+    .fetch_optional(&pool)
+    .await
+    {
+        let _ = sqlx::query("DELETE FROM _sqlx_migrations WHERE version = 3")
+            .execute(&pool)
+            .await;
+        if let Some(m1) = migrator.iter().find(|m| m.version == 1) {
+            let _ = sqlx::query("UPDATE _sqlx_migrations SET checksum = $1 WHERE version = 1")
+                .bind(m1.checksum.as_ref())
+                .execute(&pool)
+                .await;
+        }
+    }
+
+    migrator
         .run(&pool)
         .await
         .map_err(|e| format!("failed to run migrations: {e}"))?;

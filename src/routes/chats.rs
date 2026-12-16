@@ -60,6 +60,7 @@ struct MemberRow {
 #[derive(sqlx::FromRow)]
 struct ChatBotRow {
     bot_id: Uuid,
+    username: String,
     name: String,
     avatar_key: Option<String>,
     owner_id: Uuid,
@@ -113,7 +114,7 @@ async fn load_chat_detail(
     .await?;
 
     let bots: Vec<ChatBotRow> = sqlx::query_as(
-        "SELECT cb.bot_id, b.name, b.avatar_key, b.owner_id
+        "SELECT cb.bot_id, b.username, b.name, b.avatar_key, b.owner_id
          FROM chat_bots cb
          JOIN bots b ON b.id = cb.bot_id
          WHERE cb.chat_id = $1
@@ -205,6 +206,7 @@ async fn load_chat_detail(
         })).collect::<Vec<_>>(),
         "bots": bots.into_iter().map(|b| serde_json::json!({
             "bot_id": b.bot_id,
+            "username": b.username,
             "name": b.name,
             "owner_id": b.owner_id,
             "avatar_url": b.avatar_key.map(|_| format!("/api/v1/bots/{}/avatar", b.bot_id)),

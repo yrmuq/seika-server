@@ -9,4 +9,4 @@
 - Communist groups forbid direct member/bot edits, renames, and avatar changes: add/remove requires strictly >50% of all current group members, name/avatar votes allow members to submit competing options and pick the plurality winner at expiry, and new non-founder members wait `VOTE_MIN_MEMBERSHIP_HOURS` before initiating votes.
 - Owner-mode group creators cannot leave without either transferring ownership to a member active within `OWNER_TRANSFER_ACTIVE_DAYS`, converting the group to communist mode, or deleting the group when they are the sole remaining member.
 - Every `Dockerfile` stage must use a SHA256-pinned `ubuntu:26.04` image to satisfy central `yrmuq/.github` policy.
-- Always ask the user before adding any new SQL migration. Pending cleanup after the user updates their dev database: squash/remove `migrations/0003_bot_username.sql` (and `0002_read_state.sql` if resetting schema).
+- Always ask the user before adding any new SQL migration.

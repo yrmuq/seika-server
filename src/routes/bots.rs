@@ -269,6 +269,7 @@ async fn get_bot(
 
 #[derive(Deserialize)]
 struct UpdateBotRequest {
+    username: Option<String>,
     name: Option<String>,
     description: Option<String>,
     outbound_webhook_url: Option<String>,
@@ -297,10 +298,28 @@ async fn update_bot(
         return Err(ApiError::forbidden("Only the bot owner can update this bot"));
     }
 
+    let username = match req.username {
+        Some(u) => {
+            let valid = validate_bot_username(&u)?;
+            let taken: Option<(Uuid,)> = sqlx::query_as(
+                "SELECT id FROM bots WHERE LOWER(username) = LOWER($1) AND id <> $2",
+            )
+            .bind(&valid)
+            .bind(bot_id)
+            .fetch_optional(&state.db)
+            .await?;
+            if taken.is_some() {
+                return Err(ApiError::validation("Bot login is already taken"));
+            }
+            valid
+        }
+        None => bot.username,
+    };
+
     let name = match req.name {
         Some(n) => {
             let t = n.trim().to_string();
-            if t.is_empty() || t.len() > 64 {
+            if t.is_empty() || t.chars().count() > 64 {
                 return Err(ApiError::validation("Bot name must be 1..64 characters"));
             }
             t
@@ -320,10 +339,11 @@ async fn update_bot(
 
     sqlx::query(
         "UPDATE bots
-         SET name = $1, description = $2, outbound_webhook_url = $3,
-             trigger_mentions = $4, trigger_dm = $5, trigger_buttons = $6, updated_at = NOW()
-         WHERE id = $7",
+         SET username = $1, name = $2, description = $3, outbound_webhook_url = $4,
+             trigger_mentions = $5, trigger_dm = $6, trigger_buttons = $7, updated_at = NOW()
+         WHERE id = $8",
     )
+    .bind(&username)
     .bind(&name)
     .bind(description.trim())
     .bind(&outbound)
@@ -333,6 +353,13 @@ async fn update_bot(
     .bind(bot_id)
     .execute(&state.db)
     .await?;
+
+    let direct_key = format!("bot:{bot_id}:{}", bot.owner_id);
+    let _ = sqlx::query("UPDATE chats SET name = $1, updated_at = NOW() WHERE direct_key = $2")
+        .bind(&name)
+        .bind(&direct_key)
+        .execute(&state.db)
+        .await;
 
     get_bot(State(state), AuthenticatedUser(auth), Path(bot_id)).await
 }
@@ -351,6 +378,11 @@ async fn delete_bot(
     if owner_id != auth.id && !auth.is_root {
         return Err(ApiError::forbidden("Only the bot owner can delete this bot"));
     }
+    let direct_key = format!("bot:{bot_id}:{owner_id}");
+    let _ = sqlx::query("DELETE FROM chats WHERE direct_key = $1")
+        .bind(&direct_key)
+        .execute(&state.db)
+        .await;
     sqlx::query("DELETE FROM bots WHERE id = $1")
         .bind(bot_id)
         .execute(&state.db)

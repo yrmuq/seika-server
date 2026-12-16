@@ -63,6 +63,7 @@ CREATE INDEX IF NOT EXISTS idx_chat_members_user ON chat_members (user_id);
 CREATE TABLE IF NOT EXISTS bots (
     id UUID PRIMARY KEY,
     owner_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    username TEXT NOT NULL,
     name TEXT NOT NULL,
     description TEXT NOT NULL DEFAULT '',
     avatar_key TEXT,
@@ -77,6 +78,7 @@ CREATE TABLE IF NOT EXISTS bots (
 );
 
 CREATE INDEX IF NOT EXISTS idx_bots_owner ON bots (owner_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_bots_username_lower ON bots (LOWER(username));
 
 CREATE TABLE IF NOT EXISTS chat_bots (
     chat_id UUID NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
