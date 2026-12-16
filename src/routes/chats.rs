@@ -221,6 +221,15 @@ async fn list_chats(
          FROM chats c
          JOIN chat_members cm ON cm.chat_id = c.id
          WHERE cm.user_id = $1
+           AND NOT (
+               c.kind = 'direct'
+               AND EXISTS (
+                   SELECT 1
+                   FROM chat_members cm_root
+                   JOIN users u_root ON u_root.id = cm_root.user_id
+                   WHERE cm_root.chat_id = c.id AND u_root.is_root = TRUE
+               )
+           )
          ORDER BY c.updated_at DESC",
     )
     .bind(auth.id)
@@ -247,11 +256,12 @@ async fn create_or_get_direct(
     if req.peer_user_id == auth.id {
         return Err(ApiError::validation("Cannot create a direct chat with yourself"));
     }
-    let peer: Option<(Uuid,)> =
-        sqlx::query_as("SELECT id FROM users WHERE id = $1 AND is_disabled = FALSE")
-            .bind(req.peer_user_id)
-            .fetch_optional(&state.db)
-            .await?;
+    let peer: Option<(Uuid,)> = sqlx::query_as(
+        "SELECT id FROM users WHERE id = $1 AND is_disabled = FALSE AND is_root = FALSE",
+    )
+    .bind(req.peer_user_id)
+    .fetch_optional(&state.db)
+    .await?;
     if peer.is_none() {
         return Err(ApiError::not_found("Target user not found"));
     }
@@ -360,11 +370,19 @@ async fn create_group(
     .await?;
 
     for uid in &unique_members {
-        let valid: Option<(Uuid,)> =
+        let valid: Option<(Uuid,)> = if *uid == auth.id {
             sqlx::query_as("SELECT id FROM users WHERE id = $1 AND is_disabled = FALSE")
                 .bind(uid)
                 .fetch_optional(&mut *tx)
-                .await?;
+                .await?
+        } else {
+            sqlx::query_as(
+                "SELECT id FROM users WHERE id = $1 AND is_disabled = FALSE AND is_root = FALSE",
+            )
+            .bind(uid)
+            .fetch_optional(&mut *tx)
+            .await?
+        };
         if valid.is_some() {
             sqlx::query(
                 "INSERT INTO chat_members (chat_id, user_id, is_founder)
@@ -578,11 +596,12 @@ async fn add_member(
     Json(req): Json<AddMemberRequest>,
 ) -> ApiResult<Json<serde_json::Value>> {
     require_owner_mode_and_owner(&state.db, chat_id, auth.id).await?;
-    let exists: Option<(Uuid,)> =
-        sqlx::query_as("SELECT id FROM users WHERE id = $1 AND is_disabled = FALSE")
-            .bind(req.user_id)
-            .fetch_optional(&state.db)
-            .await?;
+    let exists: Option<(Uuid,)> = sqlx::query_as(
+        "SELECT id FROM users WHERE id = $1 AND is_disabled = FALSE AND is_root = FALSE",
+    )
+    .bind(req.user_id)
+    .fetch_optional(&state.db)
+    .await?;
     if exists.is_none() {
         return Err(ApiError::not_found("User not found"));
     }

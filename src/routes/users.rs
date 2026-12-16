@@ -188,6 +188,7 @@ async fn list_users(
         "SELECT id, username, display_name, avatar_key, is_root, last_seen_at
          FROM users
          WHERE is_disabled = FALSE
+           AND is_root = FALSE
            AND (username ILIKE $1 OR display_name ILIKE $1)
          ORDER BY username ASC
          LIMIT 100",

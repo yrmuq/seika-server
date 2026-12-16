@@ -40,6 +40,7 @@ pub fn routes() -> Router<AppState> {
 struct BotRow {
     id: Uuid,
     owner_id: Uuid,
+    username: String,
     name: String,
     description: String,
     avatar_key: Option<String>,
@@ -55,10 +56,11 @@ fn serialize_bot(b: &BotRow, include_webhook: bool) -> serde_json::Value {
     let mut val = serde_json::json!({
         "id": b.id,
         "owner_id": b.owner_id,
+        "username": b.username,
         "name": b.name,
         "description": b.description,
         "avatar_url": b.avatar_key.as_ref().map(|_| format!("/api/v1/bots/{}/avatar", b.id)),
-        "webhook_path": format!("/api/v1/webhooks/bot/{}", b.id),
+        "webhook_path": format!("/api/v1/webhooks/bot/{}", b.username),
         "trigger_mentions": b.trigger_mentions,
         "trigger_dm": b.trigger_dm,
         "trigger_buttons": b.trigger_buttons,
@@ -71,12 +73,30 @@ fn serialize_bot(b: &BotRow, include_webhook: bool) -> serde_json::Value {
     val
 }
 
+fn validate_bot_username(raw: &str) -> ApiResult<String> {
+    let u = raw.trim().to_ascii_lowercase();
+    if u.len() < 2 || u.len() > 32 {
+        return Err(ApiError::validation(
+            "Bot login must be 2..32 ASCII characters (a-z, 0-9, -, _)",
+        ));
+    }
+    if !u
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+    {
+        return Err(ApiError::validation(
+            "Bot login may only contain Latin letters, digits, '-' and '_'",
+        ));
+    }
+    Ok(u)
+}
+
 async fn list_my_bots(
     State(state): State<AppState>,
     AuthenticatedUser(auth): AuthenticatedUser,
 ) -> ApiResult<Json<Vec<serde_json::Value>>> {
     let rows: Vec<BotRow> = sqlx::query_as(
-        "SELECT id, owner_id, name, description, avatar_key, outbound_webhook_url,
+        "SELECT id, owner_id, username, name, description, avatar_key, outbound_webhook_url,
                 trigger_mentions, trigger_dm, trigger_buttons, created_at, updated_at
          FROM bots WHERE owner_id = $1 ORDER BY created_at DESC",
     )
@@ -89,6 +109,8 @@ async fn list_my_bots(
 
 #[derive(Deserialize)]
 struct CreateBotRequest {
+    #[serde(default)]
+    username: String,
     name: String,
     #[serde(default)]
     description: String,
@@ -112,9 +134,25 @@ async fn create_bot(
     Json(req): Json<CreateBotRequest>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let name = req.name.trim();
-    if name.is_empty() || name.len() > 64 {
+    if name.is_empty() || name.chars().count() > 64 {
         return Err(ApiError::validation("Bot name must be 1..64 characters"));
     }
+    let bot_id = Uuid::now_v7();
+    let username = if req.username.trim().is_empty() {
+        format!("bot_{}", &bot_id.simple().to_string()[..8])
+    } else {
+        validate_bot_username(&req.username)?
+    };
+
+    let taken: Option<(Uuid,)> =
+        sqlx::query_as("SELECT id FROM bots WHERE LOWER(username) = LOWER($1)")
+            .bind(&username)
+            .fetch_optional(&state.db)
+            .await?;
+    if taken.is_some() {
+        return Err(ApiError::validation("Bot login is already taken"));
+    }
+
     let outbound = req
         .outbound_webhook_url
         .as_deref()
@@ -125,18 +163,18 @@ async fn create_bot(
         state.webhooks.validate_target_url(url)?;
     }
 
-    let bot_id = Uuid::now_v7();
     let api_token = format!("skb_{}", generate_random_token(32));
     let api_token_hash = sha256_hex(&api_token);
     let signing_secret = format!("sks_{}", generate_random_token(32));
 
     sqlx::query(
-        "INSERT INTO bots (id, owner_id, name, description, api_token_hash, signing_secret,
+        "INSERT INTO bots (id, owner_id, username, name, description, api_token_hash, signing_secret,
                            outbound_webhook_url, trigger_mentions, trigger_dm, trigger_buttons)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
     )
     .bind(bot_id)
     .bind(auth.id)
+    .bind(&username)
     .bind(name)
     .bind(req.description.trim())
     .bind(&api_token_hash)
@@ -148,11 +186,8 @@ async fn create_bot(
     .execute(&state.db)
     .await?;
 
-    // Ensure owner's private DM chat with this bot exists right away
-    let _ = ensure_owner_bot_dm(&state.db, bot_id, auth.id, name).await?;
-
     let bot: BotRow = sqlx::query_as(
-        "SELECT id, owner_id, name, description, avatar_key, outbound_webhook_url,
+        "SELECT id, owner_id, username, name, description, avatar_key, outbound_webhook_url,
                 trigger_mentions, trigger_dm, trigger_buttons, created_at, updated_at
          FROM bots WHERE id = $1",
     )
@@ -221,7 +256,7 @@ async fn get_bot(
     Path(bot_id): Path<Uuid>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let bot: BotRow = sqlx::query_as(
-        "SELECT id, owner_id, name, description, avatar_key, outbound_webhook_url,
+        "SELECT id, owner_id, username, name, description, avatar_key, outbound_webhook_url,
                 trigger_mentions, trigger_dm, trigger_buttons, created_at, updated_at
          FROM bots WHERE id = $1",
     )
@@ -249,7 +284,7 @@ async fn update_bot(
     Json(req): Json<UpdateBotRequest>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let bot: BotRow = sqlx::query_as(
-        "SELECT id, owner_id, name, description, avatar_key, outbound_webhook_url,
+        "SELECT id, owner_id, username, name, description, avatar_key, outbound_webhook_url,
                 trigger_mentions, trigger_dm, trigger_buttons, created_at, updated_at
          FROM bots WHERE id = $1",
     )
@@ -450,11 +485,11 @@ struct InboundWebhookRequest {
 
 async fn inbound_bot_webhook(
     State(state): State<AppState>,
-    Path(bot_id): Path<Uuid>,
+    Path(bot_ref): Path<String>,
     headers: HeaderMap,
     Json(req): Json<InboundWebhookRequest>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    state.guard.check_rate(&format!("webhook:{bot_id}"))?;
+    state.guard.check_rate(&format!("webhook:{bot_ref}"))?;
 
     let token = headers
         .get(AUTHORIZATION)
@@ -462,12 +497,22 @@ async fn inbound_bot_webhook(
         .and_then(|v| v.strip_prefix("Bearer "))
         .ok_or_else(ApiError::invalid_bot_token)?;
 
-    let row: Option<(Uuid, String, String)> =
-        sqlx::query_as("SELECT owner_id, name, api_token_hash FROM bots WHERE id = $1")
-            .bind(bot_id)
+    let row: Option<(Uuid, Uuid, String, String)> = if let Ok(uuid) = Uuid::parse_str(bot_ref.trim())
+    {
+        sqlx::query_as("SELECT id, owner_id, name, api_token_hash FROM bots WHERE id = $1")
+            .bind(uuid)
             .fetch_optional(&state.db)
-            .await?;
-    let (owner_id, bot_name, expected_hash) = row.ok_or_else(ApiError::invalid_bot_token)?;
+            .await?
+    } else {
+        sqlx::query_as(
+            "SELECT id, owner_id, name, api_token_hash FROM bots WHERE LOWER(username) = LOWER($1)",
+        )
+        .bind(bot_ref.trim())
+        .fetch_optional(&state.db)
+        .await?
+    };
+    let (bot_id, owner_id, bot_name, expected_hash) =
+        row.ok_or_else(ApiError::invalid_bot_token)?;
     let provided_hash = sha256_hex(token);
     if !bool::from(provided_hash.as_bytes().ct_eq(expected_hash.as_bytes())) {
         return Err(ApiError::invalid_bot_token());
