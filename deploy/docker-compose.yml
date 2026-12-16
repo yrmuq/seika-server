@@ -88,7 +88,7 @@ services:
       - seika_internal
 
   livekit:
-    image: livekit/livekit-server:v1.10.1@sha256:698a13999b4b2285866a32903724884b1e10c03259526391d9b3a72d9b73bbb4
+    image: livekit/livekit-server:v1.14.1@sha256:d5156d09b1053fd51a11d4cb568031185813044ea6a93a19363705fa270b1b3c
     restart: unless-stopped
     depends_on:
       redis:
@@ -105,7 +105,6 @@ services:
     ports:
       - "7881:7881/tcp"
       - "7882:7882/udp"
-      - "50000-50200:50000-50200/udp"
     networks:
       - seika_internal
 
