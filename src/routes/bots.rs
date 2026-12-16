@@ -160,9 +160,12 @@ async fn create_bot(
     .fetch_one(&state.db)
     .await?;
 
+    let dm_chat_id = ensure_owner_bot_dm(&state.db, bot.id, auth.id, &bot.name).await?;
+
     let mut out = serialize_bot(&bot, true);
     out["api_token"] = serde_json::json!(api_token);
     out["signing_secret"] = serde_json::json!(signing_secret);
+    out["dm_chat_id"] = serde_json::json!(dm_chat_id);
     Ok(Json(out))
 }
 
