@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use crate::auth::{hash_password, verify_password};
 use crate::errors::{ApiError, ApiResult};
-use crate::routes::auth::validate_password;
+use crate::routes::auth::{validate_password, validate_username};
 use crate::state::{AppState, AuthenticatedUser};
 
 pub fn routes() -> Router<AppState> {
@@ -63,7 +63,8 @@ async fn get_me(
 
 #[derive(Deserialize)]
 struct UpdateMeRequest {
-    display_name: String,
+    display_name: Option<String>,
+    username: Option<String>,
 }
 
 async fn update_me(
@@ -71,15 +72,37 @@ async fn update_me(
     AuthenticatedUser(auth): AuthenticatedUser,
     Json(req): Json<UpdateMeRequest>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let name = req.display_name.trim();
-    if name.is_empty() || name.len() > 64 {
-        return Err(ApiError::validation("display_name must be 1..64 characters"));
+    if let Some(raw_name) = req.display_name {
+        let name = raw_name.trim();
+        if name.is_empty() || name.chars().count() > 64 {
+            return Err(ApiError::validation("display_name must be 1..64 characters"));
+        }
+        sqlx::query("UPDATE users SET display_name = $1 WHERE id = $2")
+            .bind(name)
+            .bind(auth.id)
+            .execute(&state.db)
+            .await?;
     }
-    sqlx::query("UPDATE users SET display_name = $1 WHERE id = $2")
-        .bind(name)
+
+    if let Some(raw_username) = req.username {
+        let username = validate_username(&raw_username)?;
+        let taken: Option<(Uuid,)> = sqlx::query_as(
+            "SELECT id FROM users WHERE LOWER(username) = LOWER($1) AND id <> $2",
+        )
+        .bind(&username)
         .bind(auth.id)
-        .execute(&state.db)
+        .fetch_optional(&state.db)
         .await?;
+        if taken.is_some() {
+            return Err(ApiError::validation("Username is already taken"));
+        }
+        sqlx::query("UPDATE users SET username = $1 WHERE id = $2")
+            .bind(&username)
+            .bind(auth.id)
+            .execute(&state.db)
+            .await?;
+    }
+
     get_me(State(state), AuthenticatedUser(auth)).await
 }
 

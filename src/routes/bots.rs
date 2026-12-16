@@ -44,6 +44,7 @@ struct BotRow {
     name: String,
     description: String,
     avatar_key: Option<String>,
+    token_prefix: String,
     outbound_webhook_url: Option<String>,
     trigger_mentions: bool,
     trigger_dm: bool,
@@ -69,6 +70,7 @@ fn serialize_bot(b: &BotRow, include_webhook: bool) -> serde_json::Value {
     });
     if include_webhook {
         val["outbound_webhook_url"] = serde_json::json!(b.outbound_webhook_url);
+        val["token_prefix"] = serde_json::json!(b.token_prefix);
     }
     val
 }
@@ -96,7 +98,7 @@ async fn list_my_bots(
     AuthenticatedUser(auth): AuthenticatedUser,
 ) -> ApiResult<Json<Vec<serde_json::Value>>> {
     let rows: Vec<BotRow> = sqlx::query_as(
-        "SELECT id, owner_id, username, name, description, avatar_key, outbound_webhook_url,
+        "SELECT id, owner_id, username, name, description, avatar_key, token_prefix, outbound_webhook_url,
                 trigger_mentions, trigger_dm, trigger_buttons, created_at, updated_at
          FROM bots WHERE owner_id = $1 ORDER BY created_at DESC",
     )
@@ -165,12 +167,13 @@ async fn create_bot(
 
     let api_token = format!("skb_{}", generate_random_token(32));
     let api_token_hash = sha256_hex(&api_token);
+    let token_prefix: String = api_token.chars().take(9).collect();
     let signing_secret = format!("sks_{}", generate_random_token(32));
 
     sqlx::query(
-        "INSERT INTO bots (id, owner_id, username, name, description, api_token_hash, signing_secret,
+        "INSERT INTO bots (id, owner_id, username, name, description, api_token_hash, token_prefix, signing_secret,
                            outbound_webhook_url, trigger_mentions, trigger_dm, trigger_buttons)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
     )
     .bind(bot_id)
     .bind(auth.id)
@@ -178,6 +181,7 @@ async fn create_bot(
     .bind(name)
     .bind(req.description.trim())
     .bind(&api_token_hash)
+    .bind(&token_prefix)
     .bind(&signing_secret)
     .bind(&outbound)
     .bind(req.trigger_mentions)
@@ -187,7 +191,7 @@ async fn create_bot(
     .await?;
 
     let bot: BotRow = sqlx::query_as(
-        "SELECT id, owner_id, username, name, description, avatar_key, outbound_webhook_url,
+        "SELECT id, owner_id, username, name, description, avatar_key, token_prefix, outbound_webhook_url,
                 trigger_mentions, trigger_dm, trigger_buttons, created_at, updated_at
          FROM bots WHERE id = $1",
     )
@@ -256,7 +260,7 @@ async fn get_bot(
     Path(bot_id): Path<Uuid>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let bot: BotRow = sqlx::query_as(
-        "SELECT id, owner_id, username, name, description, avatar_key, outbound_webhook_url,
+        "SELECT id, owner_id, username, name, description, avatar_key, token_prefix, outbound_webhook_url,
                 trigger_mentions, trigger_dm, trigger_buttons, created_at, updated_at
          FROM bots WHERE id = $1",
     )
@@ -285,7 +289,7 @@ async fn update_bot(
     Json(req): Json<UpdateBotRequest>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let bot: BotRow = sqlx::query_as(
-        "SELECT id, owner_id, username, name, description, avatar_key, outbound_webhook_url,
+        "SELECT id, owner_id, username, name, description, avatar_key, token_prefix, outbound_webhook_url,
                 trigger_mentions, trigger_dm, trigger_buttons, created_at, updated_at
          FROM bots WHERE id = $1",
     )
@@ -464,15 +468,20 @@ async fn reroll_token(
 
     let api_token = format!("skb_{}", generate_random_token(32));
     let hash = sha256_hex(&api_token);
-    sqlx::query("UPDATE bots SET api_token_hash = $1, updated_at = NOW() WHERE id = $2")
-        .bind(&hash)
-        .bind(bot_id)
-        .execute(&state.db)
-        .await?;
+    let token_prefix: String = api_token.chars().take(9).collect();
+    sqlx::query(
+        "UPDATE bots SET api_token_hash = $1, token_prefix = $2, updated_at = NOW() WHERE id = $3",
+    )
+    .bind(&hash)
+    .bind(&token_prefix)
+    .bind(bot_id)
+    .execute(&state.db)
+    .await?;
 
     Ok(Json(serde_json::json!({
         "bot_id": bot_id,
         "api_token": api_token,
+        "token_prefix": token_prefix,
     })))
 }
 
