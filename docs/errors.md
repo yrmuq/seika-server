@@ -27,5 +27,6 @@
 | `SEIKA-SRV-4004` | Outbound webhook delivery failed or returned an invalid response. |
 | `SEIKA-SRV-5001` | Call session error or LiveKit token generation failure. |
 | `SEIKA-SRV-5002` | Push notification dispatch failed for the configured transport. |
+| `SEIKA-SRV-5003` | Repeat ring requested within the ten-second cooldown for that call and recipient. |
 | `SEIKA-SRV-9001` | Validation error in request payload or query parameters. |
 | `SEIKA-SRV-9002` | Internal database or unexpected server error. |

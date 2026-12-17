@@ -10,3 +10,4 @@
 - Owner-mode group creators cannot leave without either transferring ownership to a member active within `OWNER_TRANSFER_ACTIVE_DAYS`, converting the group to communist mode, or deleting the group when they are the sole remaining member.
 - Every `Dockerfile` stage must use a SHA256-pinned `ubuntu:26.04` image to satisfy central `yrmuq/.github` policy.
 - Always ask the user before adding any new SQL migration.
+- Connection-aware clients confirm media sessions after LiveKit connects. Count only overlapping participation in conversation duration so ringing and reconnect gaps do not inflate it.

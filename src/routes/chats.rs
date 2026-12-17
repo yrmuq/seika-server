@@ -1,7 +1,7 @@
 use axum::body::Body;
 use axum::extract::{Multipart, Path, Query, State};
-use axum::http::header::CONTENT_TYPE;
 use axum::http::Response;
+use axum::http::header::CONTENT_TYPE;
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use chrono::{Duration, Utc};
@@ -23,10 +23,14 @@ pub fn routes() -> Router<AppState> {
             get(get_group_avatar).post(upload_group_avatar),
         )
         .route("/api/v1/chats/{id}/members", post(add_member))
-        .route("/api/v1/chats/{id}/members/{user_id}", delete(remove_member))
+        .route(
+            "/api/v1/chats/{id}/members/{user_id}",
+            delete(remove_member),
+        )
         .route("/api/v1/chats/{id}/bots", post(add_bot))
         .route("/api/v1/chats/{id}/bots/{bot_id}", delete(remove_bot))
         .route("/api/v1/chats/{id}/leave", post(leave_group))
+        .route("/api/v1/chats/{id}/typing", post(typing))
         .route("/api/v1/chats/{id}/read", post(mark_chat_read))
         .route(
             "/api/v1/chats/{id}/messages",
@@ -54,6 +58,7 @@ struct MemberRow {
     avatar_key: Option<String>,
     is_founder: bool,
     joined_at: chrono::DateTime<Utc>,
+    last_read_at: chrono::DateTime<Utc>,
     last_seen_at: chrono::DateTime<Utc>,
 }
 
@@ -67,22 +72,20 @@ struct ChatBotRow {
 }
 
 pub async fn chat_member_ids(db: &sqlx::PgPool, chat_id: Uuid) -> ApiResult<Vec<Uuid>> {
-    let rows: Vec<(Uuid,)> =
-        sqlx::query_as("SELECT user_id FROM chat_members WHERE chat_id = $1")
-            .bind(chat_id)
-            .fetch_all(db)
-            .await?;
+    let rows: Vec<(Uuid,)> = sqlx::query_as("SELECT user_id FROM chat_members WHERE chat_id = $1")
+        .bind(chat_id)
+        .fetch_all(db)
+        .await?;
     Ok(rows.into_iter().map(|(id,)| id).collect())
 }
 
 pub async fn require_membership(db: &sqlx::PgPool, chat_id: Uuid, user_id: Uuid) -> ApiResult<()> {
-    let exists: Option<(Uuid,)> = sqlx::query_as(
-        "SELECT user_id FROM chat_members WHERE chat_id = $1 AND user_id = $2",
-    )
-    .bind(chat_id)
-    .bind(user_id)
-    .fetch_optional(db)
-    .await?;
+    let exists: Option<(Uuid,)> =
+        sqlx::query_as("SELECT user_id FROM chat_members WHERE chat_id = $1 AND user_id = $2")
+            .bind(chat_id)
+            .bind(user_id)
+            .fetch_optional(db)
+            .await?;
     if exists.is_none() {
         return Err(ApiError::forbidden("You are not a member of this chat"));
     }
@@ -103,7 +106,7 @@ async fn load_chat_detail(
     viewer_id: Option<Uuid>,
 ) -> ApiResult<serde_json::Value> {
     let members: Vec<MemberRow> = sqlx::query_as(
-        "SELECT cm.user_id, u.username, u.display_name, u.avatar_key, cm.is_founder, cm.joined_at, u.last_seen_at
+        "SELECT cm.user_id, u.username, u.display_name, u.avatar_key, cm.is_founder, cm.joined_at,cm.last_read_at, u.last_seen_at
          FROM chat_members cm
          JOIN users u ON u.id = cm.user_id
          WHERE cm.chat_id = $1
@@ -170,7 +173,10 @@ async fn load_chat_detail(
             String::new()
         }
     });
-    let last_message_at = last_msg.as_ref().map(|m| m.created_at).unwrap_or(chat.updated_at);
+    let last_message_at = last_msg
+        .as_ref()
+        .map(|m| m.created_at)
+        .unwrap_or(chat.updated_at);
     let last_message_from_bot = last_msg
         .as_ref()
         .map(|m| m.sender_bot_id.is_some())
@@ -199,7 +205,7 @@ async fn load_chat_detail(
             "display_name": m.display_name,
             "avatar_url": m.avatar_key.map(|_| format!("/api/v1/users/{}/avatar", m.user_id)),
             "is_founder": m.is_founder,
-            "joined_at": m.joined_at,
+            "joined_at": m.joined_at,"last_read_at":m.last_read_at,
             "last_seen_at": m.last_seen_at,
             "online": state.ws.is_online(m.user_id),
             "eligible_owner_successor": m.last_seen_at >= active_cutoff,
@@ -256,7 +262,9 @@ async fn create_or_get_direct(
     Json(req): Json<CreateDirectRequest>,
 ) -> ApiResult<Json<serde_json::Value>> {
     if req.peer_user_id == auth.id {
-        return Err(ApiError::validation("Cannot create a direct chat with yourself"));
+        return Err(ApiError::validation(
+            "Cannot create a direct chat with yourself",
+        ));
     }
     let peer: Option<(Uuid,)> = sqlx::query_as(
         "SELECT id FROM users WHERE id = $1 AND is_disabled = FALSE AND is_root = FALSE",
@@ -283,7 +291,9 @@ async fn create_or_get_direct(
     .fetch_optional(&state.db)
     .await?
     {
-        return Ok(Json(load_chat_detail(&state, existing, Some(auth.id)).await?));
+        return Ok(Json(
+            load_chat_detail(&state, existing, Some(auth.id)).await?,
+        ));
     }
 
     let chat_id = Uuid::now_v7();
@@ -449,18 +459,64 @@ async fn get_chat(
     Ok(Json(load_chat_detail(&state, chat, Some(auth.id)).await?))
 }
 
+#[derive(Deserialize)]
+struct ReadCursor {
+    through: Option<Uuid>,
+}
+
 async fn mark_chat_read(
     State(state): State<AppState>,
     AuthenticatedUser(auth): AuthenticatedUser,
     Path(chat_id): Path<Uuid>,
+    Query(query): Query<ReadCursor>,
 ) -> ApiResult<Json<serde_json::Value>> {
     require_membership(&state.db, chat_id, auth.id).await?;
-    sqlx::query("UPDATE chat_members SET last_read_at = NOW() WHERE chat_id = $1 AND user_id = $2")
-        .bind(chat_id)
-        .bind(auth.id)
-        .execute(&state.db)
-        .await?;
-    Ok(Json(serde_json::json!({ "ok": true })))
+    let at:Option<chrono::DateTime<Utc>>=sqlx::query_scalar(
+      "UPDATE chat_members SET last_read_at=GREATEST(last_read_at,
+       CASE WHEN $3::uuid IS NULL THEN NOW() ELSE (SELECT created_at FROM messages WHERE id=$3 AND chat_id=$1) END)
+       WHERE chat_id=$1 AND user_id=$2 RETURNING last_read_at")
+       .bind(chat_id).bind(auth.id).bind(query.through).fetch_optional(&state.db).await?;
+    if let Some(at) = at {
+        let members = chat_member_ids(&state.db, chat_id).await?;
+        state
+            .ws
+            .broadcast_to(
+                &members,
+                "chat.read",
+                serde_json::json!({"chat_id":chat_id,"user_id":auth.id,"at":at}),
+            )
+            .await;
+    }
+    Ok(Json(serde_json::json!({"ok":true})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Typing {
+    action: String,
+}
+
+async fn typing(
+    State(state): State<AppState>,
+    AuthenticatedUser(auth): AuthenticatedUser,
+    Path(chat_id): Path<Uuid>,
+    Json(body): Json<Typing>,
+) -> ApiResult<Json<serde_json::Value>> {
+    if !matches!(body.action.as_str(), "typing" | "erasing" | "idle") {
+        return Err(ApiError::validation("Unknown typing action"));
+    }
+    require_membership(&state.db, chat_id, auth.id).await?;
+    let mut members = chat_member_ids(&state.db, chat_id).await?;
+    members.retain(|id| *id != auth.id);
+    state
+        .ws
+        .broadcast_to(
+            &members,
+            "chat.typing",
+            serde_json::json!({"chat_id":chat_id,"user_id":auth.id,"action":body.action}),
+        )
+        .await;
+    Ok(Json(serde_json::json!({"ok":true})))
 }
 
 async fn require_owner_mode_and_owner(
@@ -475,7 +531,9 @@ async fn require_owner_mode_and_owner(
             .await?;
     let (kind, gov, owner_id) = row.ok_or_else(|| ApiError::not_found("Chat not found"))?;
     if kind != "group" {
-        return Err(ApiError::invalid_governance("Action only applies to groups"));
+        return Err(ApiError::invalid_governance(
+            "Action only applies to groups",
+        ));
     }
     if gov == "communist" {
         return Err(ApiError::communist_requires_vote());
@@ -742,8 +800,17 @@ async fn leave_group(
     let mut tx = state.db.begin().await?;
 
     if gov == "owner" && owner_id == Some(auth.id) {
-        let other_members: Vec<Uuid> = members.iter().copied().filter(|id| *id != auth.id).collect();
-        let action = req.action.as_deref().unwrap_or("").trim().to_ascii_lowercase();
+        let other_members: Vec<Uuid> = members
+            .iter()
+            .copied()
+            .filter(|id| *id != auth.id)
+            .collect();
+        let action = req
+            .action
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
 
         if other_members.is_empty() {
             if action != "delete" && !action.is_empty() {
@@ -856,11 +923,10 @@ async fn leave_group(
         .bind(auth.id)
         .execute(&mut *tx)
         .await?;
-    let remaining: (i64,) =
-        sqlx::query_as("SELECT COUNT(*) FROM chat_members WHERE chat_id = $1")
-            .bind(chat_id)
-            .fetch_one(&mut *tx)
-            .await?;
+    let remaining: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM chat_members WHERE chat_id = $1")
+        .bind(chat_id)
+        .fetch_one(&mut *tx)
+        .await?;
     if remaining.0 == 0 {
         sqlx::query("DELETE FROM chats WHERE id = $1")
             .bind(chat_id)
@@ -893,6 +959,7 @@ fn default_limit() -> i64 {
 
 #[derive(sqlx::FromRow)]
 struct MessageRow {
+    call_history: Option<serde_json::Value>,
     id: Uuid,
     chat_id: Uuid,
     sender_user_id: Option<Uuid>,
@@ -918,7 +985,7 @@ async fn list_messages(
         sqlx::query_as(
             "SELECT m.id, m.chat_id, m.sender_user_id, m.sender_bot_id,
                     COALESCE(u.display_name, b.name, 'System') AS sender_name,
-                    m.content, m.attachments, m.buttons, m.created_at, m.updated_at
+                    m.content, m.attachments, m.buttons,m.call_history, m.created_at, m.updated_at
              FROM messages m
              LEFT JOIN users u ON u.id = m.sender_user_id
              LEFT JOIN bots b ON b.id = m.sender_bot_id
@@ -935,7 +1002,7 @@ async fn list_messages(
         sqlx::query_as(
             "SELECT m.id, m.chat_id, m.sender_user_id, m.sender_bot_id,
                     COALESCE(u.display_name, b.name, 'System') AS sender_name,
-                    m.content, m.attachments, m.buttons, m.created_at, m.updated_at
+                    m.content, m.attachments, m.buttons,m.call_history, m.created_at, m.updated_at
              FROM messages m
              LEFT JOIN users u ON u.id = m.sender_user_id
              LEFT JOIN bots b ON b.id = m.sender_bot_id
@@ -959,7 +1026,7 @@ async fn list_messages(
                 "sender_user_id": m.sender_user_id,
                 "sender_bot_id": m.sender_bot_id,
                 "sender_name": m.sender_name,
-                "content": m.content,
+                "call_history":m.call_history,"content": m.content,
                 "attachments": m.attachments,
                 "buttons": m.buttons,
                 "created_at": m.created_at,
@@ -1017,16 +1084,16 @@ async fn send_message(
     let msg_id = Uuid::now_v7();
     let attachments_json = serde_json::Value::Array(attachments);
 
-    sqlx::query(
+    let created_at: chrono::DateTime<Utc> = sqlx::query_scalar(
         "INSERT INTO messages (id, chat_id, sender_user_id, content, attachments)
-         VALUES ($1, $2, $3, $4, $5)",
+         VALUES ($1, $2, $3, $4, $5) RETURNING created_at",
     )
     .bind(msg_id)
     .bind(chat_id)
     .bind(auth.id)
     .bind(&content)
     .bind(&attachments_json)
-    .execute(&state.db)
+    .fetch_one(&state.db)
     .await?;
 
     sqlx::query("UPDATE chats SET updated_at = NOW() WHERE id = $1")
@@ -1039,11 +1106,10 @@ async fn send_message(
         .execute(&state.db)
         .await?;
 
-    let (sender_name,): (String,) =
-        sqlx::query_as("SELECT display_name FROM users WHERE id = $1")
-            .bind(auth.id)
-            .fetch_one(&state.db)
-            .await?;
+    let (sender_name,): (String,) = sqlx::query_as("SELECT display_name FROM users WHERE id = $1")
+        .bind(auth.id)
+        .fetch_one(&state.db)
+        .await?;
 
     let payload = serde_json::json!({
         "id": msg_id,
@@ -1054,8 +1120,8 @@ async fn send_message(
         "content": content,
         "attachments": attachments_json,
         "buttons": [],
-        "created_at": Utc::now(),
-        "updated_at": Utc::now(),
+        "created_at": created_at,
+        "updated_at": created_at,
     });
 
     let members = chat_member_ids(&state.db, chat_id).await?;
