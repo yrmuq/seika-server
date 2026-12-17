@@ -14,5 +14,5 @@
 - `src/routes/` — REST v1 handlers (`health`, `auth`, `users`, `chats`, `votes`, `bots`, `calls`, `admin`).
 - `admin-ui/` — Standalone zero-bundler admin panel HTML/CSS/JS with live i18n and Light/Dark/System themes.
 - `migrations/0001_initial.sql` — Initial domain-agnostic PostgreSQL schema.
-- `migrations/0005_call_history.sql` and `src/routes/history.sql` — call connection intervals, per-recipient ring limits, and chat history accounting for reconnects.
+- `migrations/0005_call_history.sql` and `src/routes/history.sql` — call connection intervals, per-recipient ring limits, and live and completed call cards accounting for reconnects.
 - `deploy/` — Production `docker-compose.yml`, Caddyfile, and LiveKit configuration template.

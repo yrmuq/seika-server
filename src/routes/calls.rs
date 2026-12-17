@@ -87,6 +87,16 @@ async fn lock_chat(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, chat: Uuid) -
     Ok(())
 }
 
+async fn update_history(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    call: Uuid,
+) -> ApiResult<serde_json::Value> {
+    Ok(sqlx::query_scalar(include_str!("history.sql"))
+        .bind(call)
+        .fetch_one(&mut **tx)
+        .await?)
+}
+
 async fn start_or_join_call(
     State(state): State<AppState>,
     AuthenticatedUser(auth): AuthenticatedUser,
@@ -174,8 +184,27 @@ async fn start_or_join_call(
             .execute(&mut *tx)
             .await?;
     }
+    if newly_started {
+        sqlx::query("UPDATE chats SET updated_at=NOW() WHERE id=$1")
+            .bind(chat_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    let message = update_history(&mut tx, call.id).await?;
     tx.commit().await?;
     let members = chat_member_ids(&state.db, chat_id).await?;
+    state
+        .ws
+        .broadcast_to(
+            &members,
+            if newly_started {
+                "message.created"
+            } else {
+                "message.updated"
+            },
+            message,
+        )
+        .await;
     if newly_started {
         let others: Vec<Uuid> = members
             .iter()
@@ -257,9 +286,21 @@ async fn connected(
     let call:Uuid=sqlx::query_scalar("UPDATE call_participants p SET last_ping=clock_timestamp() FROM calls c
         WHERE c.id=p.call_id AND c.active AND c.chat_id=$1 AND p.user_id=$2 AND p.connection_id=$3 AND p.left_at IS NULL RETURNING c.id")
         .bind(chat).bind(auth.id).bind(q.connection).fetch_optional(&mut *tx).await?.ok_or_else(||ApiError::call_error("Connection no longer active"))?;
-    sqlx::query("INSERT INTO call_connections(id,call_id,user_id) VALUES ($1,$2,$3) ON CONFLICT(id) DO NOTHING")
+    let joined=sqlx::query("INSERT INTO call_connections(id,call_id,user_id) VALUES ($1,$2,$3) ON CONFLICT(id) DO NOTHING")
         .bind(q.connection).bind(call).bind(auth.id).execute(&mut *tx).await?;
+    let message = if joined.rows_affected() > 0 {
+        Some(update_history(&mut tx, call).await?)
+    } else {
+        None
+    };
     tx.commit().await?;
+    if let Some(message) = message {
+        let members = chat_member_ids(&state.db, chat).await?;
+        state
+            .ws
+            .broadcast_to(&members, "message.updated", message)
+            .await;
+    }
     Ok(Json(serde_json::json!({"ok":true})))
 }
 
@@ -344,30 +385,16 @@ async fn depart(
     let ended=sqlx::query("UPDATE calls SET active=false,ended_at=coalesce((SELECT max(left_at) FROM call_participants WHERE call_id=$1),NOW())
         WHERE id=$1 AND NOT EXISTS (SELECT FROM call_participants WHERE call_id=$1 AND left_at IS NULL)")
         .bind(call).execute(&mut *tx).await?.rows_affected()>0;
-    let message: Option<serde_json::Value> = if ended {
-        sqlx::query("UPDATE chats SET updated_at=NOW() WHERE id=$1")
-            .bind(chat)
-            .execute(&mut *tx)
-            .await?;
-        Some(
-            sqlx::query_scalar(include_str!("history.sql"))
-                .bind(call)
-                .bind(Uuid::now_v7())
-                .fetch_one(&mut *tx)
-                .await?,
-        )
-    } else {
-        None
-    };
+    let message = update_history(&mut tx, call).await?;
     tx.commit().await?;
     let members = chat_member_ids(&state.db, chat).await?;
     let event = serde_json::json!({"call_id":call,"chat_id":chat,"user_id":user});
-    if let Some(msg) = message {
+    state
+        .ws
+        .broadcast_to(&members, "message.updated", message)
+        .await;
+    if ended {
         state.ws.broadcast_to(&members, "call.ended", event).await;
-        state
-            .ws
-            .broadcast_to(&members, "message.created", msg)
-            .await;
     } else if user.is_some() {
         state
             .ws
@@ -441,12 +468,8 @@ mod tests {
         for (u, start, end) in [(a, 2., 70.), (b, 10., 35.), (b, 45., 80.)] {
             sqlx::query("INSERT INTO call_connections(id,call_id,user_id,connected_at,disconnected_at) VALUES ($1,$2,$3,to_timestamp($4),to_timestamp($5))")
                 .bind(Uuid::now_v7()).bind(call).bind(u).bind(start).bind(end).execute(&mut *tx).await.unwrap();
-            let result: serde_json::Value = sqlx::query_scalar(include_str!("history.sql"))
-                .bind(call)
-                .bind(Uuid::now_v7())
-                .fetch_one(&mut *tx)
-                .await
-                .unwrap();
+            let result = update_history(&mut tx, call).await.unwrap();
+            assert_eq!(result["id"], call.to_string());
             let data = &result["call_history"];
             assert_eq!(data["wait_seconds"], if u == a { 80 } else { 10 });
             assert_eq!(
@@ -460,6 +483,12 @@ mod tests {
                 }
             );
         }
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM messages WHERE chat_id=$1")
+            .bind(chat)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
         tx.rollback().await.unwrap();
     }
 }

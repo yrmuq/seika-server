@@ -94,6 +94,7 @@ pub async fn require_membership(db: &sqlx::PgPool, chat_id: Uuid, user_id: Uuid)
 
 #[derive(sqlx::FromRow)]
 struct LastMessageRow {
+    call_history: Option<serde_json::Value>,
     content: String,
     sender_bot_id: Option<Uuid>,
     created_at: chrono::DateTime<Utc>,
@@ -134,7 +135,7 @@ async fn load_chat_detail(
             .await?;
 
     let last_msg: Option<LastMessageRow> = sqlx::query_as(
-        "SELECT content, sender_bot_id, created_at, (jsonb_array_length(attachments) > 0) AS has_attachments
+        "SELECT content, call_history, sender_bot_id, created_at, (jsonb_array_length(attachments) > 0) AS has_attachments
          FROM messages
          WHERE chat_id = $1
          ORDER BY id DESC
@@ -150,7 +151,7 @@ async fn load_chat_detail(
              FROM messages m
              JOIN chat_members cm ON cm.chat_id = m.chat_id AND cm.user_id = $2
              WHERE m.chat_id = $1
-               AND m.created_at > cm.last_read_at
+               AND m.call_history IS NULL AND m.created_at > cm.last_read_at
                AND (m.sender_user_id IS NULL OR m.sender_user_id <> $2)",
         )
         .bind(chat.id)
@@ -195,6 +196,7 @@ async fn load_chat_detail(
         "is_bot_dm": is_bot_dm,
         "unread_count": unread_count,
         "last_message_preview": last_message_preview,
+        "last_call_history":last_msg.as_ref().and_then(|m|m.call_history.as_ref()),
         "last_message_at": last_message_at,
         "last_message_from_bot": last_message_from_bot,
         "created_at": chat.created_at,
