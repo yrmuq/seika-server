@@ -21,6 +21,10 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/chats/{id}/call/connected", post(connected))
         .route("/api/v1/chats/{id}/call/ring/{user}", post(ring))
         .route("/api/v1/chats/{id}/call/leave", post(leave_call))
+        .route(
+            "/api/v1/chats/{id}/call/stop-screen/{user}",
+            post(stop_screen),
+        )
 }
 
 #[derive(sqlx::FromRow)]
@@ -301,6 +305,45 @@ async fn connected(
             .broadcast_to(&members, "message.updated", message)
             .await;
     }
+    Ok(Json(serde_json::json!({"ok":true})))
+}
+
+async fn stop_screen(
+    State(state): State<AppState>,
+    AuthenticatedUser(auth): AuthenticatedUser,
+    Path((chat, target)): Path<(Uuid, Uuid)>,
+    Query(q): Query<Connection>,
+) -> ApiResult<Json<serde_json::Value>> {
+    require_membership(&state.db, chat, auth.id).await?;
+    let allowed: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+        SELECT 1 FROM calls c JOIN chats h ON h.id=c.chat_id
+        JOIN call_participants a ON a.call_id=c.id AND a.left_at IS NULL
+        JOIN call_participants b ON b.call_id=c.id AND b.left_at IS NULL
+        WHERE c.active AND c.id=$1 AND c.chat_id=$2 AND h.kind='direct'
+        AND a.user_id=$3 AND b.user_id=$4 AND a.user_id<>b.user_id)",
+    )
+    .bind(q.call)
+    .bind(chat)
+    .bind(auth.id)
+    .bind(target)
+    .fetch_one(&state.db)
+    .await?;
+    if !allowed {
+        return Err(ApiError::forbidden(
+            "Both users must be in the same direct call",
+        ));
+    }
+    state
+        .ws
+        .broadcast_to(
+            &[target],
+            "call.stop_screen",
+            serde_json::json!({
+                "chat_id":chat,"call_id":q.call,"requested_by":auth.id
+            }),
+        )
+        .await;
     Ok(Json(serde_json::json!({"ok":true})))
 }
 

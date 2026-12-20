@@ -16,3 +16,4 @@
 - `migrations/0001_initial.sql` — Initial domain-agnostic PostgreSQL schema.
 - `migrations/0005_call_history.sql` and `src/routes/history.sql` — call connection intervals, per-recipient ring limits, and live and completed call cards accounting for reconnects.
 - `deploy/` — Production `docker-compose.yml`, Caddyfile, and LiveKit configuration template.
+- `migrations/0006_message_replies.sql` and `src/routes/messages.sql` — reply references, live quote previews and edit timestamps. Retire 0006 after rollout and baseline consolidation.

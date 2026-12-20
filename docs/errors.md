@@ -19,6 +19,7 @@
 | `SEIKA-SRV-2005` | Member has not met `VOTE_MIN_MEMBERSHIP_HOURS` requirement to initiate a group vote. |
 | `SEIKA-SRV-2006` | Vote is already closed, duplicate active vote exists, or invalid option submitted. |
 | `SEIKA-SRV-2007` | Direct mutation is forbidden in a communist-mode group; initiate a vote instead. |
+| `SEIKA-SRV-2008` | Three hours have elapsed since the author sent the message. |
 | `SEIKA-SRV-3001` | Uploaded file or avatar exceeds `MAX_FILE_SIZE_MB` or has an unsupported format. |
 | `SEIKA-SRV-3002` | Storage backend read, write, encryption, or deletion failure. |
 | `SEIKA-SRV-4001` | Invalid or revoked bot webhook token. |

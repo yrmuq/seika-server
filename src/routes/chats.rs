@@ -36,6 +36,10 @@ pub fn routes() -> Router<AppState> {
             "/api/v1/chats/{id}/messages",
             get(list_messages).post(send_message),
         )
+        .route(
+            "/api/v1/chats/{id}/messages/{message}",
+            delete(delete_message).patch(edit_message),
+        )
 }
 
 #[derive(sqlx::FromRow)]
@@ -959,8 +963,11 @@ fn default_limit() -> i64 {
     50
 }
 
-#[derive(sqlx::FromRow)]
+#[derive(sqlx::FromRow, serde::Serialize)]
 struct MessageRow {
+    edited_at: Option<chrono::DateTime<Utc>>,
+    reply_to: Option<Uuid>,
+    quote: Option<serde_json::Value>,
     call_history: Option<serde_json::Value>,
     id: Uuid,
     chat_id: Uuid,
@@ -979,72 +986,82 @@ async fn list_messages(
     AuthenticatedUser(auth): AuthenticatedUser,
     Path(chat_id): Path<Uuid>,
     Query(query): Query<MessageQuery>,
-) -> ApiResult<Json<Vec<serde_json::Value>>> {
+) -> ApiResult<Json<Vec<MessageRow>>> {
     require_membership(&state.db, chat_id, auth.id).await?;
     let limit = query.limit.clamp(1, 200);
 
-    let rows: Vec<MessageRow> = if let Some(before) = query.before {
-        sqlx::query_as(
-            "SELECT m.id, m.chat_id, m.sender_user_id, m.sender_bot_id,
-                    COALESCE(u.display_name, b.name, 'System') AS sender_name,
-                    m.content, m.attachments, m.buttons,m.call_history, m.created_at, m.updated_at
-             FROM messages m
-             LEFT JOIN users u ON u.id = m.sender_user_id
-             LEFT JOIN bots b ON b.id = m.sender_bot_id
-             WHERE m.chat_id = $1 AND m.id < $2
-             ORDER BY m.id DESC
-             LIMIT $3",
-        )
+    let rows: Vec<MessageRow> = sqlx::query_as(include_str!("messages.sql"))
         .bind(chat_id)
-        .bind(before)
+        .bind(query.before)
+        .bind(None::<Uuid>)
         .bind(limit)
         .fetch_all(&state.db)
-        .await?
-    } else {
-        sqlx::query_as(
-            "SELECT m.id, m.chat_id, m.sender_user_id, m.sender_bot_id,
-                    COALESCE(u.display_name, b.name, 'System') AS sender_name,
-                    m.content, m.attachments, m.buttons,m.call_history, m.created_at, m.updated_at
-             FROM messages m
-             LEFT JOIN users u ON u.id = m.sender_user_id
-             LEFT JOIN bots b ON b.id = m.sender_bot_id
-             WHERE m.chat_id = $1
-             ORDER BY m.id DESC
-             LIMIT $2",
-        )
-        .bind(chat_id)
-        .bind(limit)
-        .fetch_all(&state.db)
-        .await?
-    };
-
-    let list = rows
-        .into_iter()
-        .rev()
-        .map(|m| {
-            serde_json::json!({
-                "id": m.id,
-                "chat_id": m.chat_id,
-                "sender_user_id": m.sender_user_id,
-                "sender_bot_id": m.sender_bot_id,
-                "sender_name": m.sender_name,
-                "call_history":m.call_history,"content": m.content,
-                "attachments": m.attachments,
-                "buttons": m.buttons,
-                "created_at": m.created_at,
-                "updated_at": m.updated_at,
-            })
-        })
-        .collect();
-    Ok(Json(list))
+        .await?;
+    Ok(Json(rows.into_iter().rev().collect()))
 }
 
 #[derive(Deserialize)]
-struct SendMessageRequest {
+struct MessageBody {
     #[serde(default)]
     content: String,
     #[serde(default)]
     attachment_ids: Vec<Uuid>,
+}
+#[derive(Deserialize)]
+struct SendMessageRequest {
+    #[serde(flatten)]
+    body: MessageBody,
+    reply_to: Option<Uuid>,
+}
+
+async fn message_body(
+    db: &mut sqlx::PgConnection,
+    chat: Uuid,
+    author: Uuid,
+    body: MessageBody,
+) -> ApiResult<(String, serde_json::Value)> {
+    let content = body.content.trim().to_owned();
+    if content.is_empty() && body.attachment_ids.is_empty() {
+        return Err(ApiError::validation(
+            "Message must include text or at least one attachment",
+        ));
+    }
+    if content.len() > 16_000 {
+        return Err(ApiError::validation("Message exceeds 16000 bytes"));
+    }
+    let rows: Vec<serde_json::Value> = sqlx::query_scalar(
+        "SELECT jsonb_build_object('id',id,'filename',filename,'content_type',content_type,
+         'size_bytes',size_bytes,'url','/api/v1/files/'||id::text)
+         FROM files WHERE id=ANY($1) AND uploader_id=$2 AND chat_id=$3
+         AND (expires_at IS NULL OR expires_at>NOW())
+         ORDER BY array_position($1,id) FOR SHARE",
+    )
+    .bind(&body.attachment_ids)
+    .bind(author)
+    .bind(chat)
+    .fetch_all(db)
+    .await?;
+    if rows.len() != body.attachment_ids.len() {
+        return Err(ApiError::validation(
+            "Invalid, duplicate or expired attachment",
+        ));
+    }
+    Ok((content, serde_json::Value::Array(rows)))
+}
+
+async fn message_json(
+    db: &mut sqlx::PgConnection,
+    chat: Uuid,
+    id: Uuid,
+) -> ApiResult<serde_json::Value> {
+    let row: MessageRow = sqlx::query_as(include_str!("messages.sql"))
+        .bind(chat)
+        .bind(None::<Uuid>)
+        .bind(id)
+        .bind(1_i64)
+        .fetch_one(db)
+        .await?;
+    Ok(serde_json::json!(row))
 }
 
 async fn send_message(
@@ -1054,78 +1071,27 @@ async fn send_message(
     Json(req): Json<SendMessageRequest>,
 ) -> ApiResult<Json<serde_json::Value>> {
     require_membership(&state.db, chat_id, auth.id).await?;
-    let content = req.content.trim().to_string();
-    if content.is_empty() && req.attachment_ids.is_empty() {
-        return Err(ApiError::validation(
-            "Message must include text or at least one attachment",
-        ));
+    let mut tx = state.db.begin().await?;
+    let (content, attachments) = message_body(&mut tx, chat_id, auth.id, req.body).await?;
+    if let Some(target) = req.reply_to {
+        sqlx::query("SELECT id FROM messages WHERE id=$1 AND chat_id=$2 AND call_history IS NULL FOR KEY SHARE")
+            .bind(target).bind(chat_id).fetch_optional(&mut *tx).await?
+            .ok_or_else(||ApiError::not_found("Original message no longer available"))?;
     }
-    if content.len() > 16_000 {
-        return Err(ApiError::validation("Message exceeds 16000 characters"));
-    }
-
-    let mut attachments = Vec::new();
-    for fid in &req.attachment_ids {
-        let row: Option<(Uuid, String, String, i64)> = sqlx::query_as(
-            "SELECT id, filename, content_type, size_bytes FROM files WHERE id = $1",
-        )
-        .bind(fid)
-        .fetch_optional(&state.db)
-        .await?;
-        if let Some((id, filename, content_type, size_bytes)) = row {
-            attachments.push(serde_json::json!({
-                "id": id,
-                "filename": filename,
-                "content_type": content_type,
-                "size_bytes": size_bytes,
-                "url": format!("/api/v1/files/{id}"),
-            }));
-        }
-    }
-
     let msg_id = Uuid::now_v7();
-    let attachments_json = serde_json::Value::Array(attachments);
-
-    let created_at: chrono::DateTime<Utc> = sqlx::query_scalar(
-        "INSERT INTO messages (id, chat_id, sender_user_id, content, attachments)
-         VALUES ($1, $2, $3, $4, $5) RETURNING created_at",
-    )
-    .bind(msg_id)
-    .bind(chat_id)
-    .bind(auth.id)
-    .bind(&content)
-    .bind(&attachments_json)
-    .fetch_one(&state.db)
-    .await?;
-
-    sqlx::query("UPDATE chats SET updated_at = NOW() WHERE id = $1")
+    sqlx::query("INSERT INTO messages (id,chat_id,sender_user_id,content,attachments,reply_to) VALUES ($1,$2,$3,$4,$5,$6)")
+        .bind(msg_id).bind(chat_id).bind(auth.id).bind(&content).bind(attachments).bind(req.reply_to)
+        .execute(&mut *tx).await?;
+    sqlx::query("UPDATE chats SET updated_at=NOW() WHERE id=$1")
         .bind(chat_id)
-        .execute(&state.db)
+        .execute(&mut *tx)
         .await?;
-    sqlx::query("UPDATE chat_members SET last_read_at = NOW() WHERE chat_id = $1 AND user_id = $2")
-        .bind(chat_id)
-        .bind(auth.id)
-        .execute(&state.db)
-        .await?;
-
-    let (sender_name,): (String,) = sqlx::query_as("SELECT display_name FROM users WHERE id = $1")
-        .bind(auth.id)
-        .fetch_one(&state.db)
-        .await?;
-
-    let payload = serde_json::json!({
-        "id": msg_id,
-        "chat_id": chat_id,
-        "sender_user_id": auth.id,
-        "sender_bot_id": null,
-        "sender_name": sender_name,
-        "content": content,
-        "attachments": attachments_json,
-        "buttons": [],
-        "created_at": created_at,
-        "updated_at": created_at,
-    });
-
+    let payload = message_json(&mut tx, chat_id, msg_id).await?;
+    let sender_name = payload["sender_name"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    tx.commit().await?;
     let members = chat_member_ids(&state.db, chat_id).await?;
     state
         .ws
@@ -1164,5 +1130,91 @@ async fn send_message(
         &content,
     );
 
+    Ok(Json(payload))
+}
+
+async fn edit_message(
+    State(state): State<AppState>,
+    AuthenticatedUser(auth): AuthenticatedUser,
+    Path((chat, id)): Path<(Uuid, Uuid)>,
+    Json(body): Json<MessageBody>,
+) -> ApiResult<Json<serde_json::Value>> {
+    require_membership(&state.db, chat, auth.id).await?;
+    let mut tx = state.db.begin().await?;
+    let (content, attachments) = message_body(&mut tx, chat, auth.id, body).await?;
+    let previous = own_attachments(&mut tx, chat, id, auth.id).await?;
+    let changed=sqlx::query("UPDATE messages SET content=$1, attachments=$2, edited_at=clock_timestamp(),updated_at=clock_timestamp()
+        WHERE id=$3 AND created_at > clock_timestamp()-interval '3 hours'")
+        .bind(content).bind(attachments).bind(id).execute(&mut *tx).await?;
+    if changed.rows_affected() == 0 {
+        return Err(ApiError::new(
+            axum::http::StatusCode::FORBIDDEN,
+            "SEIKA-SRV-2008",
+            "The three-hour edit window has expired",
+        ));
+    }
+    expire_removed(&mut tx, chat, previous).await?;
+    let msg = message_json(&mut tx, chat, id).await?;
+    tx.commit().await?;
+    let members = chat_member_ids(&state.db, chat).await?;
+    state
+        .ws
+        .broadcast_to(&members, "message.updated", msg.clone())
+        .await;
+    Ok(Json(msg))
+}
+
+async fn own_attachments(
+    db: &mut sqlx::PgConnection,
+    chat: Uuid,
+    id: Uuid,
+    author: Uuid,
+) -> ApiResult<serde_json::Value> {
+    sqlx::query_scalar("SELECT attachments FROM messages WHERE chat_id=$1 AND id=$2 AND sender_user_id=$3 AND call_history IS NULL AND sender_bot_id IS NULL FOR UPDATE")
+        .bind(chat).bind(id).bind(author).fetch_optional(db).await?
+        .ok_or_else(||ApiError::forbidden("Only the author can change this message"))
+}
+
+async fn expire_removed(
+    db: &mut sqlx::PgConnection,
+    chat: Uuid,
+    previous: serde_json::Value,
+) -> ApiResult<()> {
+    if previous.as_array().is_none_or(Vec::is_empty) {
+        return Ok(());
+    }
+    sqlx::query(
+        "UPDATE files f SET expires_at=NOW() WHERE f.chat_id=$1
+      AND f.id IN (SELECT (a->>'id')::uuid FROM jsonb_array_elements($2) a)
+      AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.chat_id=$1
+          AND m.attachments @> jsonb_build_array(jsonb_build_object('id', f.id)))",
+    )
+    .bind(chat)
+    .bind(previous)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+async fn delete_message(
+    State(state): State<AppState>,
+    AuthenticatedUser(auth): AuthenticatedUser,
+    Path((chat, id)): Path<(Uuid, Uuid)>,
+) -> ApiResult<Json<serde_json::Value>> {
+    require_membership(&state.db, chat, auth.id).await?;
+    let mut tx = state.db.begin().await?;
+    let previous = own_attachments(&mut tx, chat, id, auth.id).await?;
+    sqlx::query("DELETE FROM messages WHERE id=$1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    expire_removed(&mut tx, chat, previous).await?;
+    tx.commit().await?;
+    let members = chat_member_ids(&state.db, chat).await?;
+    let payload = serde_json::json!({"id":id,"chat_id":chat});
+    state
+        .ws
+        .broadcast_to(&members, "message.deleted", payload.clone())
+        .await;
     Ok(Json(payload))
 }
