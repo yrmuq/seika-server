@@ -86,7 +86,6 @@ async fn main() {
     let push = PushDispatcher::new(
         config.ntfy_url.clone(),
         config.ntfy_token.clone(),
-        config.fcm_server_key.clone(),
     );
     let webhooks = WebhookClient::new(config.webhook_allowed_private_hosts.clone());
 

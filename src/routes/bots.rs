@@ -658,22 +658,18 @@ async fn inbound_bot_webhook(
         .broadcast_to(&members, "message.created", payload.clone())
         .await;
 
-    let offline: Vec<Uuid> = members
-        .into_iter()
-        .filter(|uid| !state.ws.is_online(*uid))
-        .collect();
-    if !offline.is_empty() {
+    if !members.is_empty() {
         let push = state.push.clone();
         let db = state.db.clone();
         let preview: String = content.chars().take(120).collect();
         tokio::spawn(async move {
             push.notify_users(
                 &db,
-                &offline,
-                &bot_name,
-                &preview,
+                &members,
                 "message.created",
                 target_chat_id,
+                msg_id,
+                Some((&bot_name, &preview)),
             )
             .await;
         });

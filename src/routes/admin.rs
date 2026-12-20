@@ -101,7 +101,7 @@ async fn overview(
         "registration_mode": state.config.registration_mode,
         "max_file_size_mb": state.config.max_file_size_mb,
         "file_ttl_days": state.config.file_ttl_days,
-        "push_modes": state.config.enabled_push_modes(),
+        "push_modes": state.push.modes(),
         "counts": {
             "users": users_count,
             "chats": chats_count,

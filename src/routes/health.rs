@@ -17,7 +17,10 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/health", get(health))
         .route("/api/v1/meta", get(meta))
         .route("/api/v1/ws", get(ws_handler))
-        .route("/api/v1/push/device", put(register_push_device))
+        .route(
+            "/api/v1/push/device",
+            put(register_push_device).delete(remove_push_device),
+        )
 }
 
 #[derive(Serialize)]
@@ -40,7 +43,8 @@ async fn meta(State(state): State<AppState>) -> Json<serde_json::Value> {
         "registration_mode": state.config.registration_mode,
         "max_file_size_mb": state.config.max_file_size_mb,
         "file_ttl_days": state.config.file_ttl_days,
-        "push_modes": state.config.enabled_push_modes(),
+        "push_modes": state.push.modes(),
+        "firebase":state.push.public_config(),
         "livekit_url": state.config.livekit_public_url,
         "screen_presets": default_screen_presets(),
         "vote_min_membership_hours": state.config.vote_min_membership_hours,
@@ -61,7 +65,9 @@ async fn ws_handler(
 ) -> ApiResult<impl IntoResponse> {
     let claims = decode_jwt(&state.config.jwt_secret, &query.token)?;
     if claims.kind != "access" || !claims.totp_verified {
-        return Err(ApiError::invalid_token("WebSocket requires verified access token"));
+        return Err(ApiError::invalid_token(
+            "WebSocket requires verified access token",
+        ));
     }
     let user_id = Uuid::parse_str(&claims.sub)
         .map_err(|_| ApiError::invalid_token("Malformed user subject"))?;
@@ -99,6 +105,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, user_id: Uuid) {
 
 #[derive(Deserialize)]
 struct PushDeviceRequest {
+    installation_id: Option<Uuid>,
     transport: String,
     endpoint: String,
     #[serde(default)]
@@ -111,30 +118,42 @@ async fn register_push_device(
     Json(req): Json<PushDeviceRequest>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let transport = req.transport.trim().to_ascii_lowercase();
-    if !matches!(transport.as_str(), "websocket" | "ntfy" | "firebase") {
-        return Err(ApiError::validation(
-            "transport must be one of: websocket, ntfy, firebase",
-        ));
-    }
     let endpoint = req.endpoint.trim();
-    if endpoint.is_empty() || endpoint.len() > 512 {
-        return Err(ApiError::validation("endpoint must be 1..512 characters"));
+    if endpoint.is_empty() || endpoint.len() > 2048 || !state.push.accepts(&transport, endpoint) {
+        return Err(ApiError::validation("Invalid or disabled push destination"));
     }
+    let mut tx = state.db.begin().await?;
+    if let Some(id) = req.installation_id {
+        sqlx::query("DELETE FROM push_devices WHERE user_id=$1 AND installation_id=$2")
+            .bind(user.id)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    if transport != "websocket" {
+        sqlx::query("INSERT INTO push_devices (id,user_id,transport,endpoint,device_label,updated_at,installation_id)
+            VALUES($1,$2,$3,$4,$5,NOW(),$6) ON CONFLICT(user_id,transport,endpoint)
+            DO UPDATE SET device_label=EXCLUDED.device_label,installation_id=EXCLUDED.installation_id,updated_at=NOW()")
+            .bind(Uuid::now_v7()).bind(user.id).bind(transport).bind(endpoint).bind(req.device_label.trim()).bind(req.installation_id)
+            .execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    Ok(Json(serde_json::json!({"status":"registered"})))
+}
 
-    let id = Uuid::now_v7();
-    sqlx::query(
-        "INSERT INTO push_devices (id, user_id, transport, endpoint, device_label, updated_at)
-         VALUES ($1, $2, $3, $4, $5, NOW())
-         ON CONFLICT (user_id, transport, endpoint)
-         DO UPDATE SET device_label = EXCLUDED.device_label, updated_at = NOW()",
-    )
-    .bind(id)
-    .bind(user.id)
-    .bind(&transport)
-    .bind(endpoint)
-    .bind(req.device_label.trim())
-    .execute(&state.db)
-    .await?;
-
-    Ok(Json(serde_json::json!({ "status": "registered", "transport": transport })))
+#[derive(Deserialize)]
+struct Unregister {
+    installation_id: Uuid,
+}
+async fn remove_push_device(
+    State(state): State<AppState>,
+    AuthenticatedUser(user): AuthenticatedUser,
+    Query(q): Query<Unregister>,
+) -> ApiResult<Json<serde_json::Value>> {
+    sqlx::query("DELETE FROM push_devices WHERE user_id=$1 AND installation_id=$2")
+        .bind(user.id)
+        .bind(q.installation_id)
+        .execute(&state.db)
+        .await?;
+    Ok(Json(serde_json::json!({"status":"removed"})))
 }

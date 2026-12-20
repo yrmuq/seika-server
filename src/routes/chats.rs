@@ -1098,11 +1098,8 @@ async fn send_message(
         .broadcast_to(&members, "message.created", payload.clone())
         .await;
 
-    let offline_targets: Vec<Uuid> = members
-        .into_iter()
-        .filter(|uid| *uid != auth.id && !state.ws.is_online(*uid))
-        .collect();
-    if !offline_targets.is_empty() {
+    let push_targets: Vec<Uuid> = members.into_iter().filter(|uid| *uid != auth.id).collect();
+    if !push_targets.is_empty() {
         let push = state.push.clone();
         let db = state.db.clone();
         let preview: String = content.chars().take(120).collect();
@@ -1110,11 +1107,11 @@ async fn send_message(
         tokio::spawn(async move {
             push.notify_users(
                 &db,
-                &offline_targets,
-                &sender_title,
-                &preview,
+                &push_targets,
                 "message.created",
                 chat_id,
+                msg_id,
+                Some((&sender_title, &preview)),
             )
             .await;
         });

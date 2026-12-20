@@ -13,3 +13,4 @@
 - Connection-aware clients confirm media sessions after LiveKit connects. Count only overlapping participation in conversation duration so ringing and reconnect gaps do not inflate it.
 - One call occupies one message at its original start time. Update it in place so later chat messages keep their position and sidebar preview.
 - Keep the reply target ID when the original disappears so clients can distinguish a deleted quote from a standalone message.
+- Suppress message notifications on read rather than account presence. An idle desktop can stay online while its owner uses another device.

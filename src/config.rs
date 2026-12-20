@@ -63,7 +63,6 @@ pub struct Config {
     pub webhook_allowed_private_hosts: Vec<String>,
     pub ntfy_url: Option<String>,
     pub ntfy_token: Option<String>,
-    pub fcm_server_key: Option<String>,
     pub languages_dir: PathBuf,
     pub admin_ui_dir: PathBuf,
     pub rate_limit_per_minute: u32,
@@ -154,10 +153,6 @@ impl Config {
 
         let ntfy_url = env::var("NTFY_URL").ok().filter(|s| !s.trim().is_empty());
         let ntfy_token = env::var("NTFY_TOKEN").ok().filter(|s| !s.trim().is_empty());
-        let fcm_server_key = env::var("FCM_SERVER_KEY")
-            .ok()
-            .filter(|s| !s.trim().is_empty());
-
         let languages_dir = PathBuf::from(env_or("LANGUAGES_DIR", "languages"));
         let admin_ui_dir = PathBuf::from(env_or("ADMIN_UI_DIR", "admin-ui"));
         let rate_limit_per_minute: u32 = env_parse("RATE_LIMIT_PER_MINUTE", 180)?;
@@ -187,24 +182,12 @@ impl Config {
             webhook_allowed_private_hosts,
             ntfy_url,
             ntfy_token,
-            fcm_server_key,
             languages_dir,
             admin_ui_dir,
             rate_limit_per_minute,
             login_lockout_attempts,
             login_lockout_seconds,
         })
-    }
-
-    pub fn enabled_push_modes(&self) -> Vec<&'static str> {
-        let mut modes = vec!["websocket"];
-        if self.ntfy_url.is_some() {
-            modes.push("ntfy");
-        }
-        if self.fcm_server_key.is_some() {
-            modes.push("firebase");
-        }
-        modes
     }
 
     pub fn max_file_size_bytes(&self) -> usize {

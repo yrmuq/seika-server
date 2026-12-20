@@ -124,6 +124,9 @@ async fn start_or_join_call(
     .fetch_optional(&mut *tx)
     .await?;
 
+    if query.call.is_some() && existing.as_ref().map(|c| c.id) != query.call {
+        return Err(ApiError::call_error("Call is no longer active"));
+    }
     let (call, newly_started) = match existing {
         Some(c) => (c, false),
         None => {
@@ -236,10 +239,10 @@ async fn start_or_join_call(
             push.notify_users(
                 &db,
                 &others,
-                "Incoming Seika Call",
-                &format!("{caller} started a call"),
                 "call.ringing",
                 chat_id,
+                call.id,
+                Some(("Incoming Seika Call", &format!("{caller} started a call"))),
             )
             .await;
         });
@@ -299,6 +302,20 @@ async fn connected(
     };
     tx.commit().await?;
     if let Some(message) = message {
+        let user = auth.id;
+        state
+            .ws
+            .broadcast_to(
+                &[user],
+                "call.answered",
+                serde_json::json!({"chat_id":chat,"call_id":call}),
+            )
+            .await;
+        let (push, db) = (state.push.clone(), state.db.clone());
+        tokio::spawn(async move {
+            push.notify_users(&db, &[user], "call.answered", chat, call, None)
+                .await;
+        });
         let members = chat_member_ids(&state.db, chat).await?;
         state
             .ws
@@ -381,10 +398,10 @@ async fn ring(
             .notify_users(
                 &state.db,
                 &[target],
-                "Incoming Seika Call",
-                &format!("{name} is calling"),
                 "call.ringing",
                 chat,
+                q.call.unwrap_or_default(),
+                Some(("Incoming Seika Call", &format!("{name} is calling"))),
             )
             .await;
     });
@@ -438,6 +455,11 @@ async fn depart(
         .await;
     if ended {
         state.ws.broadcast_to(&members, "call.ended", event).await;
+        let (push, db) = (state.push.clone(), state.db.clone());
+        tokio::spawn(async move {
+            push.notify_users(&db, &members, "call.ended", chat, call, None)
+                .await;
+        });
     } else if user.is_some() {
         state
             .ws

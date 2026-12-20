@@ -29,5 +29,9 @@
 | `SEIKA-SRV-5001` | Call session error or LiveKit token generation failure. |
 | `SEIKA-SRV-5002` | Push notification dispatch failed for the configured transport. |
 | `SEIKA-SRV-5003` | Repeat ring requested within the ten-second cooldown for that call and recipient. |
+| `SEIKA-SRV-6001` | Missing or invalid Firebase project configuration or service key. |
+| `SEIKA-SRV-6002` | Push installation lookup failed. |
+| `SEIKA-SRV-6003` | Firebase OAuth credential exchange failed. |
+| `SEIKA-SRV-6004` | Push delivery failed or returned a non-success status. |
 | `SEIKA-SRV-9001` | Validation error in request payload or query parameters. |
 | `SEIKA-SRV-9002` | Internal database or unexpected server error. |

@@ -36,7 +36,8 @@ services:
       WEBHOOK_ALLOWED_PRIVATE_HOSTS: ${WEBHOOK_ALLOWED_PRIVATE_HOSTS:-}
       NTFY_URL: ${NTFY_URL:-}
       NTFY_TOKEN: ${NTFY_TOKEN:-}
-      FCM_SERVER_KEY: ${FCM_SERVER_KEY:-}
+      UNIFIEDPUSH_BASES: ${UNIFIEDPUSH_BASES:-}
+      FCM_CONFIG_FILE: ${FCM_CONFIG_FILE:+/run/seika/firebase.json}
       RATE_LIMIT_PER_MINUTE: ${RATE_LIMIT_PER_MINUTE:-180}
       LOGIN_LOCKOUT_ATTEMPTS: ${LOGIN_LOCKOUT_ATTEMPTS:-8}
       LOGIN_LOCKOUT_SECONDS: ${LOGIN_LOCKOUT_SECONDS:-900}
@@ -46,6 +47,7 @@ services:
       - "${ADMIN_HOST_BIND:-127.0.0.1}:8081:8081"
     volumes:
       - seika_storage:/data/storage
+      - ${FCM_CONFIG_FILE:-/dev/null}:/run/seika/firebase.json:ro
     read_only: true
     tmpfs:
       - /tmp
