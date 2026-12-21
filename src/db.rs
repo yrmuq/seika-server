@@ -74,8 +74,8 @@ async fn bootstrap_root(pool: &PgPool, config: &Config) -> Result<(), String> {
     let id = Uuid::now_v7();
 
     sqlx::query(
-        "INSERT INTO users (id, username, display_name, password_hash, is_root, totp_secret, totp_verified)
-         VALUES ($1, $2, $3, $4, TRUE, $5, FALSE)",
+        "INSERT INTO users (id, username, display_name, password_hash, is_root, totp_secret, totp_verified, gender)
+         VALUES ($1, $2, $3, $4, TRUE, $5, FALSE, 'male')",
     )
     .bind(id)
     .bind(&config.root_username)

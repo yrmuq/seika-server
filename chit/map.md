@@ -18,3 +18,4 @@
 - `deploy/` — Production `docker-compose.yml`, Caddyfile, and LiveKit configuration template.
 - `migrations/0006_message_replies.sql` and `src/routes/messages.sql` — reply references, live quote previews and edit timestamps. Retire 0006 after rollout and baseline consolidation.
 - `migrations/0007_push_installations.sql` — account-specific installation identity and UnifiedPush transport.
+- `migrations/0008_profile_gender.sql` backfills existing users and requires explicit values on insert. `src/routes/users.rs` validates profile changes and signals presence refreshes to direct contacts.

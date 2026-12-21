@@ -6,12 +6,12 @@ All identifiers are UUIDv7 strings. No domain names are persisted in database re
 
 - `GET /api/v1/health` — Liveness probe (`status`, `version`).
 - `GET /api/v1/meta` — Public server capabilities (`protocol_version: 1`, `registration_mode`, `max_file_size_mb`, `file_ttl_days`, `push_modes`, `screen_presets`, `livekit_url`, `vote_min_membership_hours`, `vote_duration_hours`, `owner_transfer_active_days`).
-- `POST /api/v1/auth/register` — Register user (`username`, `display_name`, `password`, optional `invite_code`). Returns `challenge_token` and `totp_uri` / `totp_secret` for mandatory TOTP setup.
+- `POST /api/v1/auth/register` — Register user (`username`, `display_name`, `password`, required `gender` (`male`, `female`, `other`), optional `invite_code`). Returns `challenge_token` and `totp_uri` / `totp_secret` for mandatory TOTP setup.
 - `POST /api/v1/auth/login` — Authenticate with password. Returns `challenge_token` (`totp_setup_required` or `totp_required`).
 - `POST /api/v1/auth/totp/verify` — Complete TOTP enrollment or login challenge; returns `access_token`, `refresh_token`, and user profile.
 - `POST /api/v1/auth/refresh` — Rotate refresh token and issue new access token.
 - `POST /api/v1/auth/logout` — Revoke current refresh session.
-- `GET /api/v1/users/me`, `PATCH /api/v1/users/me`, `POST /api/v1/users/me/password`, `POST /api/v1/users/me/avatar` — Self profile management.
+- `GET /api/v1/users/me`, `PATCH /api/v1/users/me`, `POST /api/v1/users/me/password`, `POST /api/v1/users/me/avatar` — Self profile management. The owner can read or change `gender`. Direct chats supply `last_seen_form` (masculine, feminine or plural) for localized presence. Search and group members do not expose gender.
 - `GET /api/v1/users` — Search/list active users.
 - `GET /api/v1/users/:id/avatar`, `GET /api/v1/files/:id` — Authenticated relative media download.
 - `POST /api/v1/files` — Multipart encrypted file upload (enforces `MAX_FILE_SIZE_MB` and `FILE_TTL_DAYS`).
@@ -40,7 +40,7 @@ Server pushes JSON frames `{ "type": "...", "payload": { ... } }`:
 
 Bound to `ADMIN_BIND_ADDR` only by default; requires `root` JWT with verified TOTP:
 - `GET /admin/api/v1/overview`
-- `GET/POST/PATCH/DELETE /admin/api/v1/users`
+- `GET/POST/PATCH/DELETE /admin/api/v1/users` (creation requires the same gender selection as registration)
 - `GET/POST/DELETE /admin/api/v1/invites`
 - `GET/DELETE /admin/api/v1/chats`, `GET/DELETE /admin/api/v1/bots`
 - `GET /admin/api/v1/audit`

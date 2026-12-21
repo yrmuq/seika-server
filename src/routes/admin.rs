@@ -158,6 +158,7 @@ struct AdminCreateUserRequest {
     username: String,
     #[serde(default)]
     display_name: Option<String>,
+    gender: Option<String>,
     password: String,
 }
 
@@ -168,6 +169,7 @@ async fn create_user(
 ) -> ApiResult<Json<serde_json::Value>> {
     let username = validate_username(&req.username)?;
     validate_password(&req.password)?;
+    let gender = crate::routes::users::validate_gender(req.gender.as_deref())?;
     let display_name = req
         .display_name
         .as_deref()
@@ -190,14 +192,15 @@ async fn create_user(
     let totp_secret = generate_totp_secret();
 
     sqlx::query(
-        "INSERT INTO users (id, username, display_name, password_hash, is_root, totp_secret, totp_verified)
-         VALUES ($1, $2, $3, $4, FALSE, $5, FALSE)",
+        "INSERT INTO users (id, username, display_name, password_hash, is_root, totp_secret, totp_verified, gender)
+         VALUES ($1, $2, $3, $4, FALSE, $5, FALSE, $6)",
     )
     .bind(id)
     .bind(&username)
     .bind(&display_name)
     .bind(&hash)
     .bind(&totp_secret)
+    .bind(gender)
     .execute(&state.db)
     .await?;
 

@@ -14,3 +14,4 @@
 - One call occupies one message at its original start time. Update it in place so later chat messages keep their position and sidebar preview.
 - Keep the reply target ID when the original disappears so clients can distinguish a deleted quote from a standalone message.
 - Suppress message notifications on read rather than account presence. An idle desktop can stay online while its owner uses another device.
+- Require an explicit gender choice for new users. Return the value only to the account owner and use grammatical forms for the last-seen status in direct chats.

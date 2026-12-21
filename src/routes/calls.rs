@@ -521,7 +521,7 @@ mod tests {
         let a = Uuid::now_v7();
         let b = Uuid::now_v7();
         for user in [a, b] {
-            sqlx::query("INSERT INTO users(id,username,display_name,password_hash,totp_secret) VALUES ($1,$2,'test','','')").bind(user).bind(user.to_string()).execute(&mut *tx).await.unwrap();
+            sqlx::query("INSERT INTO users(id,username,display_name,password_hash,totp_secret,gender) VALUES ($1,$2,'test','','','other')").bind(user).bind(user.to_string()).execute(&mut *tx).await.unwrap();
         }
         sqlx::query("INSERT INTO chats(id,kind,governance_mode) VALUES ($1,'direct','direct')")
             .bind(chat)

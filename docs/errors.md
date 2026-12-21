@@ -12,6 +12,7 @@
 | `SEIKA-SRV-1008` | TOTP enrollment or verification is required before accessing protected endpoints. |
 | `SEIKA-SRV-1009` | Access denied: `root` administrator privileges required. |
 | `SEIKA-SRV-1010` | Rate limit exceeded for this IP address or account. |
+| `SEIKA-SRV-1011` | Missing gender at registration or an unsupported gender value. |
 | `SEIKA-SRV-2001` | Requested user, chat, message, bot, vote, or file was not found. |
 | `SEIKA-SRV-2002` | Forbidden action for current chat membership or governance role. |
 | `SEIKA-SRV-2003` | Invalid group governance transition or creator leave attempt without valid successor/conversion. |

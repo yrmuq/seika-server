@@ -29,6 +29,7 @@ struct UserProfileRow {
     id: Uuid,
     username: String,
     display_name: String,
+    gender: Option<String>,
     avatar_key: Option<String>,
     is_root: bool,
     last_seen_at: chrono::DateTime<Utc>,
@@ -51,20 +52,53 @@ async fn get_me(
     AuthenticatedUser(auth): AuthenticatedUser,
 ) -> ApiResult<Json<serde_json::Value>> {
     let row: UserProfileRow = sqlx::query_as(
-        "SELECT id, username, display_name, avatar_key, is_root, last_seen_at
+        "SELECT id, username, display_name, gender, avatar_key, is_root, last_seen_at
          FROM users WHERE id = $1",
     )
     .bind(auth.id)
     .fetch_one(&state.db)
     .await?;
     let online = state.ws.is_online(row.id);
-    Ok(Json(serialize_user(row, online)))
+    let gender = row.gender.clone();
+    let mut profile = serialize_user(row, online);
+    profile["gender"] = serde_json::json!(gender);
+    Ok(Json(profile))
 }
 
 #[derive(Deserialize)]
 struct UpdateMeRequest {
     display_name: Option<String>,
     username: Option<String>,
+    gender: Option<String>,
+}
+
+pub(super) fn validate_gender(value: Option<&str>) -> ApiResult<&str> {
+    match value {
+        Some(gender @ ("male" | "female" | "other")) => Ok(gender),
+        _ => Err(ApiError::new(
+            axum::http::StatusCode::BAD_REQUEST,
+            "SEIKA-SRV-1011",
+            "Select male, female or other",
+        )),
+    }
+}
+
+// Notify only direct contacts. Fetch the localized status form through the chat API.
+pub(super) async fn notify_contacts(state: &AppState, id: Uuid) {
+    if let Ok(ids) = sqlx::query_scalar::<_, Uuid>(
+        "SELECT DISTINCT peer.user_id FROM chat_members me
+      JOIN chats c ON c.id=me.chat_id JOIN chat_members peer ON peer.chat_id=c.id
+      WHERE me.user_id=$1 AND c.kind='direct' AND peer.user_id<>$1",
+    )
+    .bind(id)
+    .fetch_all(&state.db)
+    .await
+    {
+        state
+            .ws
+            .broadcast_to(&ids, "presence.changed", serde_json::json!({"user_id":id}))
+            .await;
+    }
 }
 
 async fn update_me(
@@ -72,37 +106,53 @@ async fn update_me(
     AuthenticatedUser(auth): AuthenticatedUser,
     Json(req): Json<UpdateMeRequest>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    if let Some(raw_name) = req.display_name {
+    let gender = req
+        .gender
+        .as_deref()
+        .map(|value| validate_gender(Some(value)))
+        .transpose()?;
+    let name = req.display_name.as_deref().map(str::trim);
+    if let Some(raw_name) = name {
         let name = raw_name.trim();
         if name.is_empty() || name.chars().count() > 64 {
-            return Err(ApiError::validation("display_name must be 1..64 characters"));
+            return Err(ApiError::validation(
+                "display_name must be 1..64 characters",
+            ));
         }
-        sqlx::query("UPDATE users SET display_name = $1 WHERE id = $2")
-            .bind(name)
-            .bind(auth.id)
-            .execute(&state.db)
-            .await?;
     }
-
-    if let Some(raw_username) = req.username {
-        let username = validate_username(&raw_username)?;
-        let taken: Option<(Uuid,)> = sqlx::query_as(
-            "SELECT id FROM users WHERE LOWER(username) = LOWER($1) AND id <> $2",
-        )
-        .bind(&username)
-        .bind(auth.id)
-        .fetch_optional(&state.db)
-        .await?;
+    let login = req.username.as_deref().map(validate_username).transpose()?;
+    if let Some(username) = login.as_deref() {
+        let taken: Option<(Uuid,)> =
+            sqlx::query_as("SELECT id FROM users WHERE LOWER(username) = LOWER($1) AND id <> $2")
+                .bind(username)
+                .bind(auth.id)
+                .fetch_optional(&state.db)
+                .await?;
         if taken.is_some() {
             return Err(ApiError::validation("Username is already taken"));
         }
-        sqlx::query("UPDATE users SET username = $1 WHERE id = $2")
-            .bind(&username)
-            .bind(auth.id)
-            .execute(&state.db)
-            .await?;
     }
-
+    sqlx::query(
+        "UPDATE users SET display_name=COALESCE($1,display_name),
+        username=COALESCE($2,username),gender=COALESCE($3,gender) WHERE id=$4",
+    )
+    .bind(name)
+    .bind(login)
+    .bind(gender)
+    .bind(auth.id)
+    .execute(&state.db)
+    .await?;
+    if let Some(value) = gender {
+        state
+            .ws
+            .broadcast_to(
+                &[auth.id],
+                "profile.updated",
+                serde_json::json!({"gender":value}),
+            )
+            .await;
+        notify_contacts(&state, auth.id).await;
+    }
     get_me(State(state), AuthenticatedUser(auth)).await
 }
 
@@ -208,7 +258,7 @@ async fn list_users(
 ) -> ApiResult<Json<Vec<serde_json::Value>>> {
     let pattern = format!("%{}%", query.q.trim());
     let rows: Vec<UserProfileRow> = sqlx::query_as(
-        "SELECT id, username, display_name, avatar_key, is_root, last_seen_at
+        "SELECT id, username, display_name, NULL::text AS gender, avatar_key, is_root, last_seen_at
          FROM users
          WHERE is_disabled = FALSE
            AND is_root = FALSE
@@ -441,5 +491,19 @@ fn sanitize_filename(name: &str) -> String {
         "file.bin".to_string()
     } else {
         cleaned
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn registration_requires_an_explicit_supported_gender() {
+        for value in [None, Some(""), Some("unknown")] {
+            assert_eq!(validate_gender(value).unwrap_err().code, "SEIKA-SRV-1011");
+        }
+        for value in ["male", "female", "other"] {
+            assert_eq!(validate_gender(Some(value)).unwrap(), value);
+        }
     }
 }

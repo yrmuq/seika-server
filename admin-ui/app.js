@@ -364,10 +364,11 @@ document.getElementById("create-user-form").addEventListener("submit", async (e)
   e.preventDefault();
   const username = document.getElementById("new-username").value.trim();
   const display_name = document.getElementById("new-display-name").value.trim() || undefined;
+  const gender = document.getElementById("new-gender").value;
   const password = document.getElementById("new-password").value;
   await api("/admin/api/v1/users", {
     method: "POST",
-    body: JSON.stringify({ username, display_name, password }),
+    body: JSON.stringify({ username, display_name, gender, password }),
   });
   e.target.reset();
   await renderUsers();

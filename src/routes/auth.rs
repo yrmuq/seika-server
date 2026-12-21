@@ -35,6 +35,7 @@ struct RegisterRequest {
     username: String,
     #[serde(default)]
     display_name: Option<String>,
+    gender: Option<String>,
     password: String,
     #[serde(default)]
     invite_code: Option<String>,
@@ -65,6 +66,7 @@ async fn register(
 
     let username = validate_username(&req.username)?;
     validate_password(&req.password)?;
+    let gender = crate::routes::users::validate_gender(req.gender.as_deref())?;
     let display_name = req
         .display_name
         .as_deref()
@@ -114,14 +116,15 @@ async fn register(
     let totp_secret = generate_totp_secret();
 
     sqlx::query(
-        "INSERT INTO users (id, username, display_name, password_hash, is_root, totp_secret, totp_verified)
-         VALUES ($1, $2, $3, $4, FALSE, $5, FALSE)",
+        "INSERT INTO users (id, username, display_name, password_hash, is_root, totp_secret, totp_verified, gender)
+         VALUES ($1, $2, $3, $4, FALSE, $5, FALSE, $6)",
     )
     .bind(user_id)
     .bind(&username)
     .bind(&display_name)
     .bind(&password_hash)
     .bind(&totp_secret)
+    .bind(gender)
     .execute(&mut *tx)
     .await?;
 
@@ -255,6 +258,7 @@ struct TotpUserRow {
     id: Uuid,
     username: String,
     display_name: String,
+    gender: String,
     avatar_key: Option<String>,
     is_root: bool,
     is_disabled: bool,
@@ -277,7 +281,7 @@ async fn verify_totp(
     state.guard.check_not_locked(&lock_key)?;
 
     let user: TotpUserRow = sqlx::query_as(
-        "SELECT id, username, display_name, avatar_key, is_root, is_disabled, totp_secret, totp_verified
+        "SELECT id, username, display_name, gender, avatar_key, is_root, is_disabled, totp_secret, totp_verified
          FROM users WHERE id = $1",
     )
     .bind(user_id)
@@ -338,6 +342,7 @@ async fn verify_totp(
             "id": user.id,
             "username": user.username,
             "display_name": user.display_name,
+            "gender": user.gender,
             "avatar_url": user.avatar_key.map(|_| format!("/api/v1/users/{}/avatar", user.id)),
             "is_root": user.is_root,
         }),
@@ -374,7 +379,7 @@ async fn refresh(
         .await?;
 
     let user: TotpUserRow = sqlx::query_as(
-        "SELECT id, username, display_name, avatar_key, is_root, is_disabled, totp_secret, totp_verified
+        "SELECT id, username, display_name, gender, avatar_key, is_root, is_disabled, totp_secret, totp_verified
          FROM users WHERE id = $1",
     )
     .bind(user_id)
@@ -419,6 +424,7 @@ async fn refresh(
             "id": user.id,
             "username": user.username,
             "display_name": user.display_name,
+            "gender": user.gender,
             "avatar_url": user.avatar_key.map(|_| format!("/api/v1/users/{}/avatar", user.id)),
             "is_root": user.is_root,
         }),

@@ -75,7 +75,11 @@ async fn ws_handler(
 }
 
 async fn handle_socket(socket: WebSocket, state: AppState, user_id: Uuid) {
+    let was_online = state.ws.is_online(user_id);
     let (conn_id, mut rx) = state.ws.register(user_id);
+    if !was_online {
+        super::users::notify_contacts(&state, user_id).await;
+    }
     let (mut sender, mut receiver) = socket.split();
 
     let send_task = tokio::spawn(async move {
@@ -101,6 +105,13 @@ async fn handle_socket(socket: WebSocket, state: AppState, user_id: Uuid) {
 
     send_task.abort();
     state.ws.unregister(user_id, conn_id);
+    if !state.ws.is_online(user_id) {
+        let _ = sqlx::query("UPDATE users SET last_seen_at=NOW() WHERE id=$1")
+            .bind(user_id)
+            .execute(&state.db)
+            .await;
+        super::users::notify_contacts(&state, user_id).await;
+    }
 }
 
 #[derive(Deserialize)]

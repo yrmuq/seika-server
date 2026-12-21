@@ -64,6 +64,7 @@ struct MemberRow {
     joined_at: chrono::DateTime<Utc>,
     last_read_at: chrono::DateTime<Utc>,
     last_seen_at: chrono::DateTime<Utc>,
+    gender: String,
 }
 
 #[derive(sqlx::FromRow)]
@@ -111,7 +112,7 @@ async fn load_chat_detail(
     viewer_id: Option<Uuid>,
 ) -> ApiResult<serde_json::Value> {
     let members: Vec<MemberRow> = sqlx::query_as(
-        "SELECT cm.user_id, u.username, u.display_name, u.avatar_key, cm.is_founder, cm.joined_at,cm.last_read_at, u.last_seen_at
+        "SELECT cm.user_id, u.username, u.display_name, u.avatar_key, cm.is_founder, cm.joined_at,cm.last_read_at, u.last_seen_at, u.gender
          FROM chat_members cm
          JOIN users u ON u.id = cm.user_id
          WHERE cm.chat_id = $1
@@ -213,6 +214,9 @@ async fn load_chat_detail(
             "is_founder": m.is_founder,
             "joined_at": m.joined_at,"last_read_at":m.last_read_at,
             "last_seen_at": m.last_seen_at,
+            "last_seen_form": if chat.kind=="direct" && !is_bot_dm {Some(match m.gender.as_str(){
+              "female"=>"feminine","other"=>"plural",_=>"masculine"
+            })} else {None},
             "online": state.ws.is_online(m.user_id),
             "eligible_owner_successor": m.last_seen_at >= active_cutoff,
         })).collect::<Vec<_>>(),
