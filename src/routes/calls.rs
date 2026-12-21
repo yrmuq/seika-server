@@ -200,24 +200,20 @@ async fn start_or_join_call(
     let message = update_history(&mut tx, call.id).await?;
     tx.commit().await?;
     let members = chat_member_ids(&state.db, chat_id).await?;
-    state
-        .ws
-        .broadcast_to(
-            &members,
-            if newly_started {
+    super::chat_actions::broadcast_message(&state, &members, if newly_started {
                 "message.created"
             } else {
                 "message.updated"
             },
             message,
-        )
-        .await;
+        ).await?;
     if newly_started {
         let others: Vec<Uuid> = members
             .iter()
             .copied()
             .filter(|id| *id != auth.id)
             .collect();
+        let others = super::chat_actions::ring_targets(&state.db, chat_id, &others).await?;
         state
             .ws
             .broadcast_to(
@@ -317,10 +313,7 @@ async fn connected(
                 .await;
         });
         let members = chat_member_ids(&state.db, chat).await?;
-        state
-            .ws
-            .broadcast_to(&members, "message.updated", message)
-            .await;
+        super::chat_actions::broadcast_message(&state, &members, "message.updated", message).await?;
     }
     Ok(Json(serde_json::json!({"ok":true})))
 }
@@ -391,6 +384,9 @@ async fn ring(
         ));
     }
     tx.commit().await?;
+    if super::chat_actions::ring_targets(&state.db, chat, &[target]).await?.is_empty() {
+        return Ok(Json(serde_json::json!({"ok":true})));
+    }
     state.ws.broadcast_to(&[target],"call.ringing",serde_json::json!({"call_id":q.call,"chat_id":chat,"started_by":auth.id,"caller_name":name,"repeat":true})).await;
     tokio::spawn(async move {
         state
@@ -449,10 +445,7 @@ async fn depart(
     tx.commit().await?;
     let members = chat_member_ids(&state.db, chat).await?;
     let event = serde_json::json!({"call_id":call,"chat_id":chat,"user_id":user});
-    state
-        .ws
-        .broadcast_to(&members, "message.updated", message)
-        .await;
+    super::chat_actions::broadcast_message(&state, &members, "message.updated", message).await?;
     if ended {
         state.ws.broadcast_to(&members, "call.ended", event).await;
         let (push, db) = (state.push.clone(), state.db.clone());

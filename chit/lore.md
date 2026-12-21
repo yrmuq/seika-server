@@ -16,3 +16,5 @@
 - Keep the reply target ID when the original disappears so clients can distinguish a deleted quote from a standalone message.
 - Suppress message notifications on read rather than account presence. An idle desktop can stay online while its owner uses another device.
 - Require an explicit gender choice for new users. Return the value only to the account owner and use grammatical forms for the last-seen status in direct chats.
+- Keep manual unread separate from `last_read_at` and filter cleared direct-chat history and quotes per viewer so marking unread or deleting a direct chat never alters the peer's read receipts or history.
+- Suppress both message pushes and call ringing/pushes while a chat is muted.

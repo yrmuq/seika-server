@@ -41,6 +41,7 @@ pub fn routes() -> Router<AppState> {
             "/api/v1/bots/{id}/avatar",
             get(get_bot_avatar).post(upload_bot_avatar),
         )
+        .route("/api/v1/bots/{id}/open", post(open_bot_chat))
         .route("/api/v1/bots/{id}/reroll-token", post(reroll_token))
         .route("/api/v1/webhooks/bot/{id}", post(inbound_bot_webhook))
         .route(
@@ -218,6 +219,19 @@ async fn create_bot(
     out["api_token"] = serde_json::json!(api_token);
     out["dm_chat_id"] = serde_json::json!(dm_chat_id);
     Ok(Json(out))
+}
+
+async fn open_bot_chat(
+    State(state): State<AppState>,
+    AuthenticatedUser(auth): AuthenticatedUser,
+    Path(bot_id): Path<Uuid>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let name:String=sqlx::query_scalar("SELECT name FROM bots WHERE id=$1 AND owner_id=$2")
+        .bind(bot_id).bind(auth.id).fetch_optional(&state.db).await?
+        .ok_or_else(||ApiError::not_found("Bot not found"))?;
+    let chat = ensure_owner_bot_dm(&state.db,bot_id,auth.id,&name).await?;
+    super::chats::restore_chat(&state,auth.id,chat).await?;
+    Ok(Json(serde_json::json!({"id":chat})))
 }
 
 async fn ensure_owner_bot_dm(
@@ -595,10 +609,7 @@ async fn inbound_bot_webhook(
             "updated_at": Utc::now(),
         });
         let members = chat_member_ids(&state.db, target_chat_id).await?;
-        state
-            .ws
-            .broadcast_to(&members, "message.updated", payload.clone())
-            .await;
+        super::chat_actions::broadcast_message(&state, &members, "message.updated", payload.clone()).await?;
         return Ok(Json(payload));
     }
 
@@ -634,10 +645,7 @@ async fn inbound_bot_webhook(
     });
 
     let members = chat_member_ids(&state.db, target_chat_id).await?;
-    state
-        .ws
-        .broadcast_to(&members, "message.created", payload.clone())
-        .await;
+    super::chat_actions::broadcast_message(&state, &members, "message.created", payload.clone()).await?;
 
     if !members.is_empty() {
         let push = state.push.clone();
@@ -751,11 +759,7 @@ async fn trigger_button_action(
             .await?;
 
             let members = chat_member_ids(&state.db, chat_id).await?;
-            state
-                .ws
-                .broadcast_to(
-                    &members,
-                    "message.updated",
+            super::chat_actions::broadcast_message(&state, &members, "message.updated",
                     serde_json::json!({
                         "id": message_id,
                         "chat_id": chat_id,
@@ -765,8 +769,7 @@ async fn trigger_button_action(
                         "buttons": new_buttons,
                         "updated_at": Utc::now(),
                     }),
-                )
-                .await;
+                ).await?;
         }
     }
 

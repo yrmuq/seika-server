@@ -15,6 +15,7 @@ use crate::state::{AppState, AuthenticatedUser};
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/v1/chats", get(list_chats))
+        .route("/api/v1/chats/actions", post(super::chat_actions::apply))
         .route("/api/v1/chats/direct", post(create_or_get_direct))
         .route("/api/v1/chats/group", post(create_group))
         .route("/api/v1/chats/{id}", get(get_chat).patch(update_group))
@@ -65,6 +66,9 @@ struct MemberRow {
     last_read_at: chrono::DateTime<Utc>,
     last_seen_at: chrono::DateTime<Utc>,
     gender: String,
+    muted_until: i64,
+    manual_unread: bool,
+    cleared_at: Option<chrono::DateTime<Utc>>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -112,7 +116,7 @@ async fn load_chat_detail(
     viewer_id: Option<Uuid>,
 ) -> ApiResult<serde_json::Value> {
     let members: Vec<MemberRow> = sqlx::query_as(
-        "SELECT cm.user_id, u.username, u.display_name, u.avatar_key, cm.is_founder, cm.joined_at,cm.last_read_at, u.last_seen_at, u.gender
+        "SELECT cm.user_id, u.username, u.display_name, u.avatar_key, cm.is_founder, cm.joined_at,cm.last_read_at, u.last_seen_at, u.gender, cm.muted_until, cm.manual_unread, cm.cleared_at
          FROM chat_members cm
          JOIN users u ON u.id = cm.user_id
          WHERE cm.chat_id = $1
@@ -139,14 +143,17 @@ async fn load_chat_detail(
             .fetch_optional(&state.db)
             .await?;
 
+    let viewer = members.iter().find(|m| Some(m.user_id) == viewer_id);
+    let cleared_at = viewer.and_then(|m| m.cleared_at);
     let last_msg: Option<LastMessageRow> = sqlx::query_as(
         "SELECT content, call_history, sender_bot_id, created_at, (jsonb_array_length(attachments) > 0) AS has_attachments
          FROM messages
-         WHERE chat_id = $1
+         WHERE chat_id = $1 AND ($2::timestamptz IS NULL OR created_at > $2)
          ORDER BY id DESC
          LIMIT 1",
     )
     .bind(chat.id)
+    .bind(cleared_at)
     .fetch_optional(&state.db)
     .await?;
 
@@ -157,6 +164,7 @@ async fn load_chat_detail(
              JOIN chat_members cm ON cm.chat_id = m.chat_id AND cm.user_id = $2
              WHERE m.chat_id = $1
                AND m.call_history IS NULL AND m.created_at > cm.last_read_at
+               AND (cm.cleared_at IS NULL OR m.created_at > cm.cleared_at)
                AND (m.sender_user_id IS NULL OR m.sender_user_id <> $2)",
         )
         .bind(chat.id)
@@ -200,6 +208,9 @@ async fn load_chat_detail(
         "active_call_id": active_call.map(|(id,)| id),
         "is_bot_dm": is_bot_dm,
         "unread_count": unread_count,
+        "manual_unread": viewer.is_some_and(|m| m.manual_unread),
+        "muted_until": viewer.map_or(0, |m| m.muted_until),
+        "cleared_at": cleared_at,
         "last_message_preview": last_message_preview,
         "last_call_history":last_msg.as_ref().and_then(|m|m.call_history.as_ref()),
         "last_message_at": last_message_at,
@@ -237,6 +248,7 @@ async fn list_chats(
          FROM chats c
          JOIN chat_members cm ON cm.chat_id = c.id
          WHERE cm.user_id = $1
+           AND (NOT cm.hidden OR EXISTS (SELECT FROM messages m WHERE m.chat_id=c.id AND m.created_at>cm.cleared_at))
            AND NOT (
                c.kind = 'direct'
                AND EXISTS (
@@ -262,6 +274,16 @@ async fn list_chats(
 #[derive(Deserialize)]
 struct CreateDirectRequest {
     peer_user_id: Uuid,
+}
+
+pub(super) async fn restore_chat(state:&AppState, user:Uuid, chat:Uuid) -> ApiResult<()> {
+    let changed = sqlx::query("UPDATE chat_members SET hidden=FALSE, manual_unread=FALSE
+        WHERE chat_id=$1 AND user_id=$2 AND (hidden OR manual_unread)")
+        .bind(chat).bind(user).execute(&state.db).await?;
+    if changed.rows_affected()>0 {
+        state.ws.broadcast_to(&[user],"chat.preferences",serde_json::json!({"action":"open","chat_ids":[chat]})).await;
+    }
+    Ok(())
 }
 
 async fn create_or_get_direct(
@@ -299,6 +321,7 @@ async fn create_or_get_direct(
     .fetch_optional(&state.db)
     .await?
     {
+        restore_chat(&state, auth.id, existing.id).await?;
         return Ok(Json(
             load_chat_detail(&state, existing, Some(auth.id)).await?,
         ));
@@ -587,7 +610,7 @@ async fn update_group(
     let members = chat_member_ids(&state.db, chat_id).await?;
     state
         .ws
-        .broadcast_to(&members, "chat.updated", detail.clone())
+        .broadcast_to(&members, "chat.updated", serde_json::json!({"chat_id":chat_id}))
         .await;
     Ok(Json(detail))
 }
@@ -997,6 +1020,7 @@ async fn list_messages(
         .bind(query.before)
         .bind(None::<Uuid>)
         .bind(limit)
+        .bind(auth.id)
         .fetch_all(&state.db)
         .await?;
     Ok(Json(rows.into_iter().rev().collect()))
@@ -1061,6 +1085,7 @@ async fn message_json(
         .bind(None::<Uuid>)
         .bind(id)
         .bind(1_i64)
+        .bind(None::<Uuid>)
         .fetch_one(db)
         .await?;
     Ok(serde_json::json!(row))
@@ -1076,8 +1101,8 @@ async fn send_message(
     let mut tx = state.db.begin().await?;
     let (content, attachments) = message_body(&mut tx, chat_id, auth.id, req.body).await?;
     if let Some(target) = req.reply_to {
-        sqlx::query("SELECT id FROM messages WHERE id=$1 AND chat_id=$2 AND call_history IS NULL FOR KEY SHARE")
-            .bind(target).bind(chat_id).fetch_optional(&mut *tx).await?
+        sqlx::query("SELECT id FROM messages WHERE id=$1 AND chat_id=$2 AND call_history IS NULL AND created_at > COALESCE((SELECT cleared_at FROM chat_members WHERE chat_id=$2 AND user_id=$3),'-infinity') FOR KEY SHARE")
+            .bind(target).bind(chat_id).bind(auth.id).fetch_optional(&mut *tx).await?
             .ok_or_else(||ApiError::not_found("Original message no longer available"))?;
     }
     let msg_id = Uuid::now_v7();
@@ -1095,10 +1120,7 @@ async fn send_message(
         .to_owned();
     tx.commit().await?;
     let members = chat_member_ids(&state.db, chat_id).await?;
-    state
-        .ws
-        .broadcast_to(&members, "message.created", payload.clone())
-        .await;
+    super::chat_actions::broadcast_message(&state, &members, "message.created", payload.clone()).await?;
 
     let push_targets: Vec<Uuid> = members.into_iter().filter(|uid| *uid != auth.id).collect();
     if !push_targets.is_empty() {
@@ -1156,10 +1178,7 @@ async fn edit_message(
     let msg = message_json(&mut tx, chat, id).await?;
     tx.commit().await?;
     let members = chat_member_ids(&state.db, chat).await?;
-    state
-        .ws
-        .broadcast_to(&members, "message.updated", msg.clone())
-        .await;
+    super::chat_actions::broadcast_message(&state, &members, "message.updated", msg.clone()).await?;
     Ok(Json(msg))
 }
 
@@ -1169,7 +1188,9 @@ async fn own_attachments(
     id: Uuid,
     author: Uuid,
 ) -> ApiResult<serde_json::Value> {
-    sqlx::query_scalar("SELECT attachments FROM messages WHERE chat_id=$1 AND id=$2 AND sender_user_id=$3 AND call_history IS NULL AND sender_bot_id IS NULL FOR UPDATE")
+    sqlx::query_scalar("SELECT attachments FROM messages WHERE chat_id=$1 AND id=$2 AND sender_user_id=$3 AND call_history IS NULL AND sender_bot_id IS NULL
+        AND created_at > COALESCE((SELECT cleared_at FROM chat_members WHERE chat_id=$1 AND user_id=$3),'-infinity')
+        FOR UPDATE")
         .bind(chat).bind(id).bind(author).fetch_optional(db).await?
         .ok_or_else(||ApiError::forbidden("Only the author can change this message"))
 }

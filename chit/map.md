@@ -19,3 +19,4 @@
 - `migrations/0006_message_replies.sql` and `src/routes/messages.sql` — reply references, live quote previews and edit timestamps. Retire 0006 after rollout and baseline consolidation.
 - `migrations/0007_push_installations.sql` — account-specific installation identity and UnifiedPush transport.
 - `migrations/0008_profile_gender.sql` backfills existing users and requires explicit values on insert. `src/routes/users.rs` validates profile changes and signals presence refreshes to direct contacts.
+- `migrations/0010_chat_preferences.sql` and `src/routes/chat_actions.rs` — per-member mute expiration, manual unread flag, personal direct-chat clearing/hiding, cleared-history message broadcast filtering, and mute-aware call ringing. `src/routes/bots.rs` also reopens hidden owner bot chats via `POST /api/v1/bots/{id}/open`.

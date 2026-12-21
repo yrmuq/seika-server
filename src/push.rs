@@ -168,8 +168,9 @@ impl PushDispatcher {
         let devices=sqlx::query_as::<_,DeviceRow>("SELECT d.id,d.transport,d.endpoint,d.installation_id FROM push_devices d
             JOIN chat_members c ON c.user_id=d.user_id AND c.chat_id=$2
             WHERE d.user_id=ANY($1) AND d.transport <> 'websocket'
-            AND (NOT $3 OR EXISTS (SELECT 1 FROM messages m WHERE m.chat_id=c.chat_id AND m.id=$4 AND (c.last_read_at IS NULL OR c.last_read_at<m.created_at)))")
-            .bind(users).bind(chat).bind(message).bind(id).fetch_all(pool).await;
+            AND (NOT $5 OR c.muted_until BETWEEN 0 AND EXTRACT(EPOCH FROM NOW()))
+            AND (NOT $3 OR EXISTS (SELECT 1 FROM messages m WHERE m.chat_id=c.chat_id AND m.id=$4 AND (c.cleared_at IS NULL OR m.created_at>c.cleared_at) AND (c.last_read_at IS NULL OR c.last_read_at<m.created_at)))")
+            .bind(users).bind(chat).bind(message).bind(id).bind(message || event=="call.ringing").fetch_all(pool).await;
         let Ok(devices) = devices else {
             tracing::warn!("[SEIKA-SRV-6002] Could not query push devices");
             return;
