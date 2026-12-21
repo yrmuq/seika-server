@@ -143,6 +143,11 @@ fn default_true() -> bool {
     true
 }
 
+fn default_bot_login(id: Uuid) -> String {
+    // UUIDv7 starts with a timestamp. Only use the random suffix for public logins.
+    format!("bot_{}", &id.simple().to_string()[20..])
+}
+
 async fn create_bot(
     State(state): State<AppState>,
     AuthenticatedUser(auth): AuthenticatedUser,
@@ -154,7 +159,7 @@ async fn create_bot(
     }
     let bot_id = Uuid::now_v7();
     let username = if req.username.trim().is_empty() {
-        format!("bot_{}", &bot_id.simple().to_string()[..8])
+        default_bot_login(bot_id)
     } else {
         validate_bot_username(&req.username)?
     };
@@ -842,4 +847,17 @@ pub fn dispatch_bot_message_triggers(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_logins_differ_for_bots_created_in_the_same_millisecond() {
+        let first = default_bot_login(Uuid::from_u128(0x01950000_0000_7000_8000_000000000001));
+        let next = default_bot_login(Uuid::from_u128(0x01950000_0000_7000_8000_000000000002));
+        assert_ne!(first, next);
+        assert!(validate_bot_username(&first).is_ok());
+    }
 }
