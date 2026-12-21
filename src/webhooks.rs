@@ -127,7 +127,7 @@ impl WebhookClient {
     pub async fn dispatch(
         &self,
         raw_url: &str,
-        signing_secret: &str,
+        api_token_hash: &[u8],
         event: &str,
         payload: &serde_json::Value,
     ) -> ApiResult<Option<OutboundActionResponse>> {
@@ -137,7 +137,7 @@ impl WebhookClient {
         let body = serde_json::to_string(payload)
             .map_err(|_| ApiError::internal("Failed to serialize webhook payload"))?;
         let timestamp = Utc::now().timestamp().to_string();
-        let signature = sign_payload(signing_secret, &timestamp, &body);
+        let signature = sign_payload(api_token_hash, &timestamp, &body);
 
         let resp = self
             .http
@@ -166,9 +166,9 @@ impl WebhookClient {
     }
 }
 
-pub fn sign_payload(secret: &str, timestamp: &str, body: &str) -> String {
+pub fn sign_payload(key: &[u8], timestamp: &str, body: &str) -> String {
     let mut mac =
-        HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC accepts any key length");
+        HmacSha256::new_from_slice(key).expect("HMAC accepts any key length");
     mac.update(timestamp.as_bytes());
     mac.update(b".");
     mac.update(body.as_bytes());

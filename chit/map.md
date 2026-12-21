@@ -8,7 +8,7 @@
 - `src/storage.rs` — `StorageBackend` trait with AES-256-GCM encrypted local volume and SigV4 S3-compatible backend plus TTL cleanup.
 - `src/livekit.rs` — LiveKit JWT access token generator and screen-share quality preset definitions.
 - `src/push.rs` — `PushDispatcher` for ntfy, UnifiedPush and FCM HTTP v1. WebSockets use WsHub (FCM).
-- `src/webhooks.rs` — SSRF-protected outbound HMAC-SHA256 webhook delivery for bot buttons and message events.
+- `src/webhooks.rs` — SSRF-protected HMAC-SHA256 delivery of button and message events. `src/routes/bots.rs` issues and rotates bot tokens. Migration 0009 revokes legacy credentials and stores the normalized HMAC key as the token digest.
 - `src/ws.rs` — Real-time WebSocket hub with optional Redis pub/sub fan-out for multi-instance scaling.
 - `src/i18n.rs` — UTF-8 INI catalog loader (`languages/English.ini`, `languages/Russian.ini`) with BOM tolerance and English fallback.
 - `src/routes/` — REST v1 handlers (`health`, `auth`, `users`, `chats`, `votes`, `bots`, `calls`, `admin`).

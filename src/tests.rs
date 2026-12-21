@@ -83,10 +83,33 @@ fn webhook_ssrf_guard_and_private_allowlist() {
 }
 
 #[test]
+fn one_bot_token_authenticates_and_verifies_both_webhook_events() {
+    use crate::routes::bots::issue_bot_token;
+    use sha2::{Digest, Sha256};
+
+    let (token, hash, prefix) = issue_bot_token();
+    assert!(token.starts_with("token_"));
+    assert_eq!(token.len(), 70);
+    assert_eq!(prefix, token[..11]);
+    assert_eq!(hash, Sha256::digest(token.as_bytes()).to_vec());
+    let (replacement, new_hash, _) = issue_bot_token();
+    let timestamp = "1700000000";
+    for body in [r#"{"event":"message","content":"Привет"}"#, r#"{"event":"action_click"}"#] {
+        let signature = sign_payload(&hash, timestamp, body);
+        assert_eq!(signature, sign_payload(token.as_bytes(), timestamp, body));
+        assert_ne!(signature, sign_payload(&new_hash, timestamp, body));
+        assert_eq!(
+            sign_payload(&new_hash, timestamp, body),
+            sign_payload(replacement.as_bytes(), timestamp, body)
+        );
+    }
+}
+
+#[test]
 fn webhook_hmac_signature_is_deterministic() {
-    let sig1 = sign_payload("secret", "1700000000", "{\"ok\":true}");
-    let sig2 = sign_payload("secret", "1700000000", "{\"ok\":true}");
-    let sig3 = sign_payload("other", "1700000000", "{\"ok\":true}");
+    let sig1 = sign_payload(b"secret", "1700000000", "{\"ok\":true}");
+    let sig2 = sign_payload(b"secret", "1700000000", "{\"ok\":true}");
+    let sig3 = sign_payload(b"other", "1700000000", "{\"ok\":true}");
     assert_eq!(sig1, sig2);
     assert_ne!(sig1, sig3);
     assert_eq!(sig1.len(), 64);

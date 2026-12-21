@@ -24,7 +24,7 @@ Seika Server is a self-hosted Rust (`Axum`) backend, isolated web administration
 - **Built-in Security:** Mandatory RFC 6238 TOTP for every user and the `root` administrator, Argon2id password hashing, sliding-window rate limiting, login lockout, audit log, and an isolated admin listener bound locally by default.
 - **Three Registration Policies:** Switch `REGISTRATION_MODE` in `.env` between `open`, one-time admin `invite`, or `disabled` (admin-only creation).
 - **Direct Chats & Two Group Governance Modes:** Creator-managed (`owner`) groups with active-successor transfer or conversion on exit, and egalitarian (`communist`) groups where member/bot changes require >50% of all members and name/avatar changes run open-proposal plurality votes.
-- **Interactive Webhook Bots:** User-owned bots with custom names/avatars, rerollable tokens and HMAC-SHA256 signing secrets, Markdown messages with interactive action buttons, and SSRF-protected outbound callbacks (with `WEBHOOK_ALLOWED_PRIVATE_HOSTS` for local `n8n`).
+- **Interactive Webhook Bots:** User-owned bots with custom names/avatars, [one token per bot for API calls and webhook signatures](docs/protocol.md#bot-tokens), Markdown messages with interactive action buttons, and SSRF-protected outbound callbacks (with `WEBHOOK_ALLOWED_PRIVATE_HOSTS` for local `n8n`).
 - **Flexible Storage & Push Transports:** Encrypted-at-rest local volume or S3-compatible backend (`STORAGE_BACKEND=local|s3`), configurable `MAX_FILE_SIZE_MB` and `FILE_TTL_DAYS`, and three push transports (`websocket`, `ntfy`, `firebase`).
 
 ---

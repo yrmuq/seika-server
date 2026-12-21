@@ -5,6 +5,7 @@
 - All database primary keys use UUIDv7 and all file or avatar references store relative storage keys rather than URLs or domains, so changing `SEIKA_DOMAIN` in `.env` never invalidates stored users, chats, files, bots, or TOTP secrets.
 - Every server user and the sole `root` administrator must enroll and verify TOTP (RFC 6238); TOTP secrets are domain-independent so 2FA survives domain changes.
 - Admin routes and the admin web UI bind only to the isolated `ADMIN_BIND_ADDR` listener by default; public subdomain routing is opt-in through `.env` and Caddy.
+- A single token authorizes bot posts and verifies both outbound event types. Rotation revokes both uses. Keep bots with no token inactive until the owner issues one.
 - Outbound bot webhooks reject loopback, link-local, and RFC1918/ULA targets by default unless explicitly allowlisted in `WEBHOOK_ALLOWED_PRIVATE_HOSTS`.
 - Communist groups forbid direct member/bot edits, renames, and avatar changes: add/remove requires strictly >50% of all current group members, name/avatar votes allow members to submit competing options and pick the plurality winner at expiry, and new non-founder members wait `VOTE_MIN_MEMBERSHIP_HOURS` before initiating votes.
 - Owner-mode group creators cannot leave without either transferring ownership to a member active within `OWNER_TRANSFER_ACTIVE_DAYS`, converting the group to communist mode, or deleting the group when they are the sole remaining member.

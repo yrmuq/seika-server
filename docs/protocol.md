@@ -22,10 +22,19 @@ All identifiers are UUIDv7 strings. No domain names are persisted in database re
 - `GET /api/v1/chats/:id/messages`, `POST /api/v1/chats/:id/messages` — Paginated history and message sending (text + attachments).
 - `GET /api/v1/chats/:id/votes`, `POST /api/v1/chats/:id/votes`, `POST /api/v1/votes/:id/options`, `POST /api/v1/votes/:id/cast` — Communist group voting (`add_member`, `remove_member`, `add_bot`, `remove_bot`, `change_name`, `change_avatar`).
 - `POST /api/v1/chats/:id/call/start`, `POST /api/v1/chats/:id/call/join`, `POST /api/v1/chats/:id/call/leave`, `GET /api/v1/chats/:id/call` — Skype-style group/DM calls with LiveKit token minting and E2EE room key coordination.
-- `GET /api/v1/bots`, `POST /api/v1/bots`, `PATCH /api/v1/bots/:id`, `DELETE /api/v1/bots/:id`, `POST /api/v1/bots/:id/avatar`, `POST /api/v1/bots/:id/reroll-token`, `POST /api/v1/bots/:id/reroll-secret` — User-owned bot management.
-- `POST /api/v1/webhooks/bot/:bot_id` — Inbound bot webhook (`Authorization: Bearer <token>`) supporting Markdown, interactive `buttons`, and `update_message_id`.
+- `GET /api/v1/bots`, `POST /api/v1/bots`, `PATCH /api/v1/bots/:id`, `DELETE /api/v1/bots/:id`, `POST /api/v1/bots/:id/avatar`, `POST /api/v1/bots/:id/reroll-token` — User-owned bot management.
+- `POST /api/v1/webhooks/bot/:username_or_uuid` — Inbound bot webhook (`Authorization: Bearer <token>`) supporting Markdown, interactive `buttons`, and `update_message_id`.
 - `POST /api/v1/messages/:id/actions/:action_id` — Trigger interactive bot button -> signed HMAC-SHA256 outbound webhook (`X-Seika-Signature`, `X-Seika-Timestamp`, `X-Seika-Event: action_click`).
 - `PUT /api/v1/push/device` — Register client push preference (`websocket` | `ntfy` | `firebase`) and device token/topic.
+
+## Bot tokens
+
+Creating a bot or calling `POST /api/v1/bots/:id/reroll-token` as its owner returns the full `api_token` once. Save the complete value including `token_` in a credential store. Rotation changes both directions at once.
+
+**Upgrade from the two-key format** — Migration 0009 revokes both previous credentials and preserves bots, chats and messages. Open each existing bot profile and issue a token before enabling the integration. A blank `token_prefix` means the bot cannot accept API requests or deliver callbacks yet.
+
+- **n8n to Seika** — Use HTTP Request with Bearer authentication. POST a JSON body such as `{"content":"Hello"}` to the bot's `webhook_path` on your Seika host. Omit `chat_id` for the owner's direct chat. To reply to an incoming message in its original chat, send the event's `chat_id`. The response contains the message `id`.
+- **Seika to n8n** — Set the bot's outbound URL to your receiver and enable the desired triggers. For both `message` and `action_click`, verify `X-Seika-Signature` as `sha256=` followed by the lowercase hex HMAC-SHA256 of the `X-Seika-Timestamp` header, a literal period and the original request body bytes. Use the full token as the key without the Bearer prefix. Check timestamp freshness and compare signatures in constant time before processing. Never forward the token to the webhook URL. Restrict verification to trusted services because the token also allows sending messages.
 
 ## WebSocket (`/api/v1/ws?token=<access_token>`)
 

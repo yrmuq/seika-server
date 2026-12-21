@@ -6,15 +6,29 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
-use crate::auth::{generate_random_token, sha256_hex};
+use crate::auth::generate_random_token;
 use crate::errors::{ApiError, ApiResult};
 use crate::routes::chats::{chat_member_ids, require_membership};
 use crate::routes::users::{detect_image_mime, read_avatar_upload};
 use crate::state::{AppState, AuthenticatedUser};
 use crate::webhooks::BotButton;
+
+const TOKEN_PREFIX: &str = "token_";
+const TOKEN_BYTES: usize = 32;
+
+// RFC 2104 normalizes keys longer than 64 bytes to SHA-256(key) for HMAC-SHA256.
+const _: () = assert!(TOKEN_PREFIX.len() + 2 * TOKEN_BYTES > 64);
+
+pub(crate) fn issue_bot_token() -> (String, Vec<u8>, String) {
+    let token = format!("{TOKEN_PREFIX}{}", generate_random_token(TOKEN_BYTES));
+    let hash = Sha256::digest(token.as_bytes()).to_vec();
+    let prefix = token[..TOKEN_PREFIX.len() + 5].to_owned();
+    (token, hash, prefix)
+}
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -28,7 +42,6 @@ pub fn routes() -> Router<AppState> {
             get(get_bot_avatar).post(upload_bot_avatar),
         )
         .route("/api/v1/bots/{id}/reroll-token", post(reroll_token))
-        .route("/api/v1/bots/{id}/reroll-secret", post(reroll_secret))
         .route("/api/v1/webhooks/bot/{id}", post(inbound_bot_webhook))
         .route(
             "/api/v1/messages/{message_id}/actions/{action_id}",
@@ -165,15 +178,11 @@ async fn create_bot(
         state.webhooks.validate_target_url(url)?;
     }
 
-    let api_token = format!("skb_{}", generate_random_token(32));
-    let api_token_hash = sha256_hex(&api_token);
-    let token_prefix: String = api_token.chars().take(9).collect();
-    let signing_secret = format!("sks_{}", generate_random_token(32));
-
+    let (api_token, api_token_hash, token_prefix) = issue_bot_token();
     sqlx::query(
-        "INSERT INTO bots (id, owner_id, username, name, description, api_token_hash, token_prefix, signing_secret,
+        "INSERT INTO bots (id, owner_id, username, name, description, api_token_hash, token_prefix,
                            outbound_webhook_url, trigger_mentions, trigger_dm, trigger_buttons)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
     )
     .bind(bot_id)
     .bind(auth.id)
@@ -182,7 +191,6 @@ async fn create_bot(
     .bind(req.description.trim())
     .bind(&api_token_hash)
     .bind(&token_prefix)
-    .bind(&signing_secret)
     .bind(&outbound)
     .bind(req.trigger_mentions)
     .bind(req.trigger_dm)
@@ -203,7 +211,6 @@ async fn create_bot(
 
     let mut out = serialize_bot(&bot, true);
     out["api_token"] = serde_json::json!(api_token);
-    out["signing_secret"] = serde_json::json!(signing_secret);
     out["dm_chat_id"] = serde_json::json!(dm_chat_id);
     Ok(Json(out))
 }
@@ -466,13 +473,11 @@ async fn reroll_token(
         return Err(ApiError::forbidden("Only the bot owner can reroll the token"));
     }
 
-    let api_token = format!("skb_{}", generate_random_token(32));
-    let hash = sha256_hex(&api_token);
-    let token_prefix: String = api_token.chars().take(9).collect();
+    let (api_token, api_token_hash, token_prefix) = issue_bot_token();
     sqlx::query(
         "UPDATE bots SET api_token_hash = $1, token_prefix = $2, updated_at = NOW() WHERE id = $3",
     )
-    .bind(&hash)
+    .bind(&api_token_hash)
     .bind(&token_prefix)
     .bind(bot_id)
     .execute(&state.db)
@@ -482,35 +487,6 @@ async fn reroll_token(
         "bot_id": bot_id,
         "api_token": api_token,
         "token_prefix": token_prefix,
-    })))
-}
-
-async fn reroll_secret(
-    State(state): State<AppState>,
-    AuthenticatedUser(auth): AuthenticatedUser,
-    Path(bot_id): Path<Uuid>,
-) -> ApiResult<Json<serde_json::Value>> {
-    let row: Option<(Uuid,)> = sqlx::query_as("SELECT owner_id FROM bots WHERE id = $1")
-        .bind(bot_id)
-        .fetch_optional(&state.db)
-        .await?;
-    let (owner_id,) = row.ok_or_else(|| ApiError::not_found("Bot not found"))?;
-    if owner_id != auth.id && !auth.is_root {
-        return Err(ApiError::forbidden(
-            "Only the bot owner can reroll the signing secret",
-        ));
-    }
-
-    let signing_secret = format!("sks_{}", generate_random_token(32));
-    sqlx::query("UPDATE bots SET signing_secret = $1, updated_at = NOW() WHERE id = $2")
-        .bind(&signing_secret)
-        .bind(bot_id)
-        .execute(&state.db)
-        .await?;
-
-    Ok(Json(serde_json::json!({
-        "bot_id": bot_id,
-        "signing_secret": signing_secret,
     })))
 }
 
@@ -536,17 +512,17 @@ async fn inbound_bot_webhook(
         .get(AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
+        .filter(|v| v.starts_with(TOKEN_PREFIX) && v.len() == TOKEN_PREFIX.len() + TOKEN_BYTES * 2)
         .ok_or_else(ApiError::invalid_bot_token)?;
 
-    let row: Option<(Uuid, Uuid, String, String)> = if let Ok(uuid) = Uuid::parse_str(bot_ref.trim())
-    {
-        sqlx::query_as("SELECT id, owner_id, name, api_token_hash FROM bots WHERE id = $1")
+    let row: Option<(Uuid, Uuid, String, Vec<u8>)> = if let Ok(uuid) = Uuid::parse_str(bot_ref.trim()) {
+        sqlx::query_as("SELECT id, owner_id, name, api_token_hash FROM bots WHERE api_token_hash IS NOT NULL AND id = $1")
             .bind(uuid)
             .fetch_optional(&state.db)
             .await?
     } else {
         sqlx::query_as(
-            "SELECT id, owner_id, name, api_token_hash FROM bots WHERE LOWER(username) = LOWER($1)",
+            "SELECT id, owner_id, name, api_token_hash FROM bots WHERE api_token_hash IS NOT NULL AND LOWER(username) = LOWER($1)",
         )
         .bind(bot_ref.trim())
         .fetch_optional(&state.db)
@@ -554,8 +530,8 @@ async fn inbound_bot_webhook(
     };
     let (bot_id, owner_id, bot_name, expected_hash) =
         row.ok_or_else(ApiError::invalid_bot_token)?;
-    let provided_hash = sha256_hex(token);
-    if !bool::from(provided_hash.as_bytes().ct_eq(expected_hash.as_bytes())) {
+    let provided_hash = Sha256::digest(token.as_bytes());
+    if !bool::from(provided_hash[..].ct_eq(&expected_hash)) {
         return Err(ApiError::invalid_bot_token());
     }
 
@@ -701,19 +677,20 @@ async fn trigger_button_action(
         .find(|b| b.id == action_id)
         .ok_or_else(|| ApiError::not_found("Button action not found on message"))?;
 
-    let bot_row: Option<(String, Option<String>, String, bool)> = sqlx::query_as(
-        "SELECT name, outbound_webhook_url, signing_secret, trigger_buttons
+    let bot_row: Option<(String, Option<String>, Option<Vec<u8>>, bool)> = sqlx::query_as(
+        "SELECT name, outbound_webhook_url, api_token_hash, trigger_buttons
          FROM bots WHERE id = $1",
     )
     .bind(bot_id)
     .fetch_optional(&state.db)
     .await?;
-    let (bot_name, outbound_url, signing_secret, trigger_buttons) =
+    let (bot_name, outbound_url, api_token_hash, trigger_buttons) =
         bot_row.ok_or_else(|| ApiError::not_found("Bot not found"))?;
 
     if !trigger_buttons {
         return Err(ApiError::bot_forbidden("Button callbacks are disabled on this bot"));
     }
+    let api_token_hash = api_token_hash.ok_or_else(ApiError::invalid_bot_token)?;
     let url = outbound_url.ok_or_else(|| {
         ApiError::webhook_failed("Bot has no outbound_webhook_url configured")
     })?;
@@ -742,7 +719,7 @@ async fn trigger_button_action(
 
     let response = state
         .webhooks
-        .dispatch(&url, &signing_secret, "action_click", &event_payload)
+        .dispatch(&url, &api_token_hash, "action_click", &event_payload)
         .await?;
 
     let mut ephemeral_notice = None;
@@ -799,7 +776,7 @@ struct TriggerBotRow {
     id: Uuid,
     name: String,
     outbound_webhook_url: Option<String>,
-    signing_secret: String,
+    api_token_hash: Vec<u8>,
     trigger_mentions: bool,
     trigger_dm: bool,
 }
@@ -825,10 +802,10 @@ pub fn dispatch_bot_message_triggers(
         let is_dm = chat_kind.map(|(k,)| k == "direct").unwrap_or(false);
 
         let bots: Vec<TriggerBotRow> = sqlx::query_as(
-            "SELECT b.id, b.name, b.outbound_webhook_url, b.signing_secret, b.trigger_mentions, b.trigger_dm
+            "SELECT b.id, b.name, b.outbound_webhook_url, b.api_token_hash, b.trigger_mentions, b.trigger_dm
              FROM chat_bots cb
              JOIN bots b ON b.id = cb.bot_id
-             WHERE cb.chat_id = $1 AND b.outbound_webhook_url IS NOT NULL",
+             WHERE cb.chat_id = $1 AND b.outbound_webhook_url IS NOT NULL AND b.api_token_hash IS NOT NULL",
         )
         .bind(chat_id)
         .fetch_all(&state.db)
@@ -858,7 +835,7 @@ pub fn dispatch_bot_message_triggers(
             });
             if let Err(e) = state
                 .webhooks
-                .dispatch(&url, &bot.signing_secret, "message", &payload)
+                .dispatch(&url, &bot.api_token_hash, "message", &payload)
                 .await
             {
                 tracing::warn!(bot_id = %bot.id, error = %e.message, "outbound bot message trigger failed");
