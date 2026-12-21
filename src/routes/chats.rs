@@ -15,10 +15,12 @@ use crate::state::{AppState, AuthenticatedUser};
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/v1/chats", get(list_chats))
+        .route("/api/v1/chats/discover", get(discover_groups))
         .route("/api/v1/chats/actions", post(super::chat_actions::apply))
         .route("/api/v1/chats/direct", post(create_or_get_direct))
         .route("/api/v1/chats/group", post(create_group))
         .route("/api/v1/chats/{id}", get(get_chat).patch(update_group))
+        .route("/api/v1/chats/{id}/join", post(join_group))
         .route(
             "/api/v1/chats/{id}/avatar",
             get(get_group_avatar).post(upload_group_avatar),
@@ -51,6 +53,7 @@ struct ChatRow {
     avatar_key: Option<String>,
     governance_mode: String,
     owner_id: Option<Uuid>,
+    is_private: bool,
     created_at: chrono::DateTime<Utc>,
     updated_at: chrono::DateTime<Utc>,
 }
@@ -108,6 +111,7 @@ struct LastMessageRow {
     sender_bot_id: Option<Uuid>,
     created_at: chrono::DateTime<Utc>,
     has_attachments: bool,
+    has_shares: bool,
 }
 
 async fn load_chat_detail(
@@ -146,7 +150,9 @@ async fn load_chat_detail(
     let viewer = members.iter().find(|m| Some(m.user_id) == viewer_id);
     let cleared_at = viewer.and_then(|m| m.cleared_at);
     let last_msg: Option<LastMessageRow> = sqlx::query_as(
-        "SELECT content, call_history, sender_bot_id, created_at, (jsonb_array_length(attachments) > 0) AS has_attachments
+        "SELECT content, call_history, sender_bot_id, created_at,
+                (jsonb_array_length(attachments) > 0) AS has_attachments,
+                (jsonb_array_length(shares) > 0) AS has_shares
          FROM messages
          WHERE chat_id = $1 AND ($2::timestamptz IS NULL OR created_at > $2)
          ORDER BY id DESC
@@ -183,6 +189,8 @@ async fn load_chat_detail(
             trimmed.chars().take(80).collect::<String>()
         } else if m.has_attachments {
             "[File]".to_string()
+        } else if m.has_shares {
+            "[Card]".to_string()
         } else {
             String::new()
         }
@@ -205,6 +213,7 @@ async fn load_chat_detail(
         "avatar_url": chat.avatar_key.map(|_| format!("/api/v1/chats/{}/avatar", chat.id)),
         "governance_mode": chat.governance_mode,
         "owner_id": chat.owner_id,
+        "is_private": chat.is_private,
         "active_call_id": active_call.map(|(id,)| id),
         "is_bot_dm": is_bot_dm,
         "unread_count": unread_count,
@@ -244,7 +253,7 @@ async fn list_chats(
     AuthenticatedUser(auth): AuthenticatedUser,
 ) -> ApiResult<Json<Vec<serde_json::Value>>> {
     let rows: Vec<ChatRow> = sqlx::query_as(
-        "SELECT c.id, c.kind, c.name, c.avatar_key, c.governance_mode, c.owner_id, c.created_at, c.updated_at
+        "SELECT c.id, c.kind, c.name, c.avatar_key, c.governance_mode, c.owner_id, c.is_private, c.created_at, c.updated_at
          FROM chats c
          JOIN chat_members cm ON cm.chat_id = c.id
          WHERE cm.user_id = $1
@@ -269,6 +278,129 @@ async fn list_chats(
         out.push(load_chat_detail(&state, chat, Some(auth.id)).await?);
     }
     Ok(Json(out))
+}
+
+#[derive(Deserialize, Default)]
+struct DiscoverGroupsQuery {
+    q: Option<String>,
+}
+
+#[derive(sqlx::FromRow)]
+struct DiscoverGroupRow {
+    id: Uuid,
+    name: Option<String>,
+    avatar_key: Option<String>,
+    governance_mode: String,
+    owner_id: Option<Uuid>,
+    is_private: bool,
+    member_count: i64,
+    is_member: bool,
+}
+
+async fn discover_groups(
+    State(state): State<AppState>,
+    AuthenticatedUser(auth): AuthenticatedUser,
+    Query(query): Query<DiscoverGroupsQuery>,
+) -> ApiResult<Json<Vec<serde_json::Value>>> {
+    let pattern = format!(
+        "%{}%",
+        query.q.as_deref().unwrap_or("").trim().to_ascii_lowercase()
+    );
+    let rows: Vec<DiscoverGroupRow> = sqlx::query_as(
+        "SELECT c.id, c.name, c.avatar_key, c.governance_mode, c.owner_id, c.is_private,
+                (SELECT COUNT(*)::BIGINT FROM chat_members m WHERE m.chat_id = c.id) AS member_count,
+                EXISTS(SELECT 1 FROM chat_members m WHERE m.chat_id = c.id AND m.user_id = $1) AS is_member
+         FROM chats c
+         WHERE c.kind = 'group'
+           AND (c.is_private = FALSE OR EXISTS(SELECT 1 FROM chat_members m WHERE m.chat_id = c.id AND m.user_id = $1))
+           AND LOWER(COALESCE(c.name, '')) LIKE $2
+         ORDER BY is_member DESC, LOWER(COALESCE(c.name, '')) ASC
+         LIMIT 100",
+    )
+    .bind(auth.id)
+    .bind(&pattern)
+    .fetch_all(&state.db)
+    .await?;
+
+    Ok(Json(
+        rows.into_iter()
+            .map(|g| {
+                serde_json::json!({
+                    "id": g.id,
+                    "name": g.name,
+                    "avatar_url": g.avatar_key.map(|_| format!("/api/v1/chats/{}/avatar", g.id)),
+                    "governance_mode": g.governance_mode,
+                    "owner_id": g.owner_id,
+                    "is_private": g.is_private,
+                    "member_count": g.member_count,
+                    "is_member": g.is_member,
+                })
+            })
+            .collect(),
+    ))
+}
+
+#[derive(Deserialize, Default)]
+struct JoinGroupRequest {
+    from_message_id: Option<Uuid>,
+}
+
+async fn join_group(
+    State(state): State<AppState>,
+    AuthenticatedUser(auth): AuthenticatedUser,
+    Path(chat_id): Path<Uuid>,
+    body: Option<Json<JoinGroupRequest>>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let chat: ChatRow = sqlx::query_as(
+        "SELECT id, kind, name, avatar_key, governance_mode, owner_id, is_private, created_at, updated_at
+         FROM chats WHERE id = $1 AND kind = 'group'",
+    )
+    .bind(chat_id)
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or_else(|| ApiError::not_found("Group not found"))?;
+
+    let already: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM chat_members WHERE chat_id = $1 AND user_id = $2)",
+    )
+    .bind(chat_id)
+    .bind(auth.id)
+    .fetch_one(&state.db)
+    .await?;
+    if !already {
+        let from_message_id = body.and_then(|Json(req)| req.from_message_id);
+        let allowed = !chat.is_private
+            || (from_message_id.is_some()
+                && super::bots::has_shared_access(
+                    &state.db,
+                    auth.id,
+                    "group",
+                    chat_id,
+                    from_message_id,
+                )
+                .await?);
+        if !allowed {
+            return Err(ApiError::forbidden("This group is private"));
+        }
+        sqlx::query(
+            "INSERT INTO chat_members (chat_id, user_id, is_founder)
+             VALUES ($1, $2, FALSE) ON CONFLICT DO NOTHING",
+        )
+        .bind(chat_id)
+        .bind(auth.id)
+        .execute(&state.db)
+        .await?;
+        let members = chat_member_ids(&state.db, chat_id).await?;
+        state
+            .ws
+            .broadcast_to(
+                &members,
+                "chat.member_joined",
+                serde_json::json!({"chat_id": chat_id, "user_id": auth.id}),
+            )
+            .await;
+    }
+    Ok(Json(load_chat_detail(&state, chat, Some(auth.id)).await?))
 }
 
 #[derive(Deserialize)]
@@ -314,7 +446,7 @@ async fn create_or_get_direct(
     let direct_key = format!("{a}:{b}");
 
     if let Some(existing) = sqlx::query_as::<_, ChatRow>(
-        "SELECT id, kind, name, avatar_key, governance_mode, owner_id, created_at, updated_at
+        "SELECT id, kind, name, avatar_key, governance_mode, owner_id, is_private, created_at, updated_at
          FROM chats WHERE direct_key = $1",
     )
     .bind(&direct_key)
@@ -350,7 +482,7 @@ async fn create_or_get_direct(
     tx.commit().await?;
 
     let chat: ChatRow = sqlx::query_as(
-        "SELECT id, kind, name, avatar_key, governance_mode, owner_id, created_at, updated_at
+        "SELECT id, kind, name, avatar_key, governance_mode, owner_id, is_private, created_at, updated_at
          FROM chats WHERE id = $1",
     )
     .bind(chat_id)
@@ -364,6 +496,10 @@ async fn create_or_get_direct(
     Ok(Json(detail))
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Deserialize)]
 struct CreateGroupRequest {
     name: String,
@@ -372,6 +508,8 @@ struct CreateGroupRequest {
     member_ids: Vec<Uuid>,
     #[serde(default)]
     bot_ids: Vec<Uuid>,
+    #[serde(default = "default_true")]
+    is_private: bool,
 }
 
 async fn create_group(
@@ -402,13 +540,14 @@ async fn create_group(
 
     let mut tx = state.db.begin().await?;
     sqlx::query(
-        "INSERT INTO chats (id, kind, name, governance_mode, owner_id)
-         VALUES ($1, 'group', $2, $3, $4)",
+        "INSERT INTO chats (id, kind, name, governance_mode, owner_id, is_private)
+         VALUES ($1, 'group', $2, $3, $4, $5)",
     )
     .bind(chat_id)
     .bind(name)
     .bind(&gov)
     .bind(owner_id)
+    .bind(req.is_private)
     .execute(&mut *tx)
     .await?;
 
@@ -439,11 +578,19 @@ async fn create_group(
     }
 
     for bid in req.bot_ids {
-        let valid: Option<(Uuid,)> = sqlx::query_as("SELECT id FROM bots WHERE id = $1")
-            .bind(bid)
-            .fetch_optional(&mut *tx)
-            .await?;
-        if valid.is_some() {
+        let valid: Option<(Uuid, bool)> =
+            sqlx::query_as("SELECT owner_id, is_private FROM bots WHERE id = $1")
+                .bind(bid)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let allowed = match valid {
+            Some((owner, is_priv)) if owner == auth.id || !is_priv => true,
+            Some(_) => {
+                super::bots::has_shared_access(&state.db, auth.id, "bot", bid, None).await?
+            }
+            None => false,
+        };
+        if allowed {
             sqlx::query(
                 "INSERT INTO chat_bots (chat_id, bot_id, added_by)
                  VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
@@ -458,7 +605,7 @@ async fn create_group(
     tx.commit().await?;
 
     let chat: ChatRow = sqlx::query_as(
-        "SELECT id, kind, name, avatar_key, governance_mode, owner_id, created_at, updated_at
+        "SELECT id, kind, name, avatar_key, governance_mode, owner_id, is_private, created_at, updated_at
          FROM chats WHERE id = $1",
     )
     .bind(chat_id)
@@ -480,7 +627,7 @@ async fn get_chat(
 ) -> ApiResult<Json<serde_json::Value>> {
     require_membership(&state.db, chat_id, auth.id).await?;
     let chat: ChatRow = sqlx::query_as(
-        "SELECT id, kind, name, avatar_key, governance_mode, owner_id, created_at, updated_at
+        "SELECT id, kind, name, avatar_key, governance_mode, owner_id, is_private, created_at, updated_at
          FROM chats WHERE id = $1",
     )
     .bind(chat_id)
@@ -579,7 +726,8 @@ async fn require_owner_mode_and_owner(
 
 #[derive(Deserialize)]
 struct UpdateGroupRequest {
-    name: String,
+    name: Option<String>,
+    is_private: Option<bool>,
 }
 
 async fn update_group(
@@ -589,18 +737,33 @@ async fn update_group(
     Json(req): Json<UpdateGroupRequest>,
 ) -> ApiResult<Json<serde_json::Value>> {
     require_owner_mode_and_owner(&state.db, chat_id, auth.id).await?;
-    let name = req.name.trim();
-    if name.is_empty() || name.len() > 80 {
-        return Err(ApiError::validation("Group name must be 1..80 characters"));
-    }
-    sqlx::query("UPDATE chats SET name = $1, updated_at = NOW() WHERE id = $2")
-        .bind(name)
+    let current: ChatRow = sqlx::query_as(
+        "SELECT id, kind, name, avatar_key, governance_mode, owner_id, is_private, created_at, updated_at
+         FROM chats WHERE id = $1",
+    )
+    .bind(chat_id)
+    .fetch_one(&state.db)
+    .await?;
+    let name = match req.name {
+        Some(raw) => {
+            let trimmed = raw.trim().to_owned();
+            if trimmed.is_empty() || trimmed.len() > 80 {
+                return Err(ApiError::validation("Group name must be 1..80 characters"));
+            }
+            trimmed
+        }
+        None => current.name.unwrap_or_default(),
+    };
+    let is_private = req.is_private.unwrap_or(current.is_private);
+    sqlx::query("UPDATE chats SET name = $1, is_private = $2, updated_at = NOW() WHERE id = $3")
+        .bind(&name)
+        .bind(is_private)
         .bind(chat_id)
         .execute(&state.db)
         .await?;
 
     let chat: ChatRow = sqlx::query_as(
-        "SELECT id, kind, name, avatar_key, governance_mode, owner_id, created_at, updated_at
+        "SELECT id, kind, name, avatar_key, governance_mode, owner_id, is_private, created_at, updated_at
          FROM chats WHERE id = $1",
     )
     .bind(chat_id)
@@ -659,15 +822,29 @@ async fn get_group_avatar(
     AuthenticatedUser(auth): AuthenticatedUser,
     Path(chat_id): Path<Uuid>,
 ) -> ApiResult<Response<Body>> {
-    require_membership(&state.db, chat_id, auth.id).await?;
-    let row: Option<(Option<String>,)> =
-        sqlx::query_as("SELECT avatar_key FROM chats WHERE id = $1")
+    let row: Option<(Option<String>, String, bool)> =
+        sqlx::query_as("SELECT avatar_key, kind, is_private FROM chats WHERE id = $1")
             .bind(chat_id)
             .fetch_optional(&state.db)
             .await?;
-    let key = row
-        .and_then(|(k,)| k)
-        .ok_or_else(|| ApiError::not_found("Group avatar not found"))?;
+    let (key, kind, is_private) =
+        row.ok_or_else(|| ApiError::not_found("Group avatar not found"))?;
+    let is_member: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM chat_members WHERE chat_id = $1 AND user_id = $2)",
+    )
+    .bind(chat_id)
+    .bind(auth.id)
+    .fetch_one(&state.db)
+    .await?;
+    if !is_member
+        && !(kind == "group"
+            && (!is_private
+                || super::bots::has_shared_access(&state.db, auth.id, "group", chat_id, None)
+                    .await?))
+    {
+        return Err(ApiError::forbidden("You are not a member of this chat"));
+    }
+    let key = key.ok_or_else(|| ApiError::not_found("Group avatar not found"))?;
     let bytes = state.storage.get(&key).await?;
     Response::builder()
         .header(CONTENT_TYPE, detect_image_mime(&bytes))
@@ -752,12 +929,17 @@ async fn add_bot(
     Json(req): Json<AddBotRequest>,
 ) -> ApiResult<Json<serde_json::Value>> {
     require_owner_mode_and_owner(&state.db, chat_id, auth.id).await?;
-    let exists: Option<(Uuid,)> = sqlx::query_as("SELECT id FROM bots WHERE id = $1")
-        .bind(req.bot_id)
-        .fetch_optional(&state.db)
-        .await?;
-    if exists.is_none() {
-        return Err(ApiError::not_found("Bot not found"));
+    let bot_row: Option<(Uuid, bool)> =
+        sqlx::query_as("SELECT owner_id, is_private FROM bots WHERE id = $1")
+            .bind(req.bot_id)
+            .fetch_optional(&state.db)
+            .await?;
+    let (owner_id, is_private) = bot_row.ok_or_else(|| ApiError::not_found("Bot not found"))?;
+    if owner_id != auth.id
+        && is_private
+        && !super::bots::has_shared_access(&state.db, auth.id, "bot", req.bot_id, None).await?
+    {
+        return Err(ApiError::forbidden("This bot is private"));
     }
     sqlx::query(
         "INSERT INTO chat_bots (chat_id, bot_id, added_by)
@@ -1002,6 +1184,7 @@ struct MessageRow {
     content: String,
     attachments: serde_json::Value,
     buttons: serde_json::Value,
+    shares: serde_json::Value,
     created_at: chrono::DateTime<Utc>,
     updated_at: chrono::DateTime<Utc>,
 }
@@ -1026,12 +1209,20 @@ async fn list_messages(
     Ok(Json(rows.into_iter().rev().collect()))
 }
 
+#[derive(Deserialize, Clone)]
+struct ShareRef {
+    kind: String,
+    id: Uuid,
+}
+
 #[derive(Deserialize)]
 struct MessageBody {
     #[serde(default)]
     content: String,
     #[serde(default)]
     attachment_ids: Vec<Uuid>,
+    #[serde(default)]
+    shares: Vec<ShareRef>,
 }
 #[derive(Deserialize)]
 struct SendMessageRequest {
@@ -1045,15 +1236,18 @@ async fn message_body(
     chat: Uuid,
     author: Uuid,
     body: MessageBody,
-) -> ApiResult<(String, serde_json::Value)> {
+) -> ApiResult<(String, serde_json::Value, serde_json::Value)> {
     let content = body.content.trim().to_owned();
-    if content.is_empty() && body.attachment_ids.is_empty() {
+    if content.is_empty() && body.attachment_ids.is_empty() && body.shares.is_empty() {
         return Err(ApiError::validation(
-            "Message must include text or at least one attachment",
+            "Message must include text, an attachment or a shared card",
         ));
     }
     if content.len() > 16_000 {
         return Err(ApiError::validation("Message exceeds 16000 bytes"));
+    }
+    if body.shares.len() > 10 {
+        return Err(ApiError::validation("Too many shared cards in one message"));
     }
     let rows: Vec<serde_json::Value> = sqlx::query_scalar(
         "SELECT jsonb_build_object('id',id,'filename',filename,'content_type',content_type,
@@ -1065,14 +1259,65 @@ async fn message_body(
     .bind(&body.attachment_ids)
     .bind(author)
     .bind(chat)
-    .fetch_all(db)
+    .fetch_all(&mut *db)
     .await?;
     if rows.len() != body.attachment_ids.len() {
         return Err(ApiError::validation(
             "Invalid, duplicate or expired attachment",
         ));
     }
-    Ok((content, serde_json::Value::Array(rows)))
+    let mut shares = Vec::with_capacity(body.shares.len());
+    let mut seen = Vec::with_capacity(body.shares.len());
+    for item in body.shares {
+        let kind = item.kind.trim().to_ascii_lowercase();
+        let key = (kind.clone(), item.id);
+        if seen.contains(&key) {
+            continue;
+        }
+        match kind.as_str() {
+            "bot" => {
+                let row: Option<(Uuid, bool)> =
+                    sqlx::query_as("SELECT owner_id, is_private FROM bots WHERE id = $1")
+                        .bind(item.id)
+                        .fetch_optional(&mut *db)
+                        .await?;
+                let (owner_id, is_private) =
+                    row.ok_or_else(|| ApiError::not_found("Shared bot not found"))?;
+                if is_private && owner_id != author {
+                    return Err(ApiError::forbidden("Only the owner can share a private bot"));
+                }
+            }
+            "group" => {
+                let row: Option<(String, Option<Uuid>, bool, bool)> = sqlx::query_as(
+                    "SELECT c.governance_mode, c.owner_id, c.is_private,
+                            EXISTS(SELECT 1 FROM chat_members m WHERE m.chat_id = c.id AND m.user_id = $2)
+                     FROM chats c WHERE c.id = $1 AND c.kind = 'group'",
+                )
+                .bind(item.id)
+                .bind(author)
+                .fetch_optional(&mut *db)
+                .await?;
+                let (gov, owner_id, is_private, is_member) =
+                    row.ok_or_else(|| ApiError::not_found("Shared group not found"))?;
+                if !is_member {
+                    return Err(ApiError::forbidden("Join the group before sharing it"));
+                }
+                if is_private && gov == "owner" && owner_id != Some(author) {
+                    return Err(ApiError::forbidden(
+                        "Only the owner can share a private group",
+                    ));
+                }
+            }
+            _ => return Err(ApiError::validation("Invalid share kind")),
+        }
+        seen.push(key);
+        shares.push(serde_json::json!({"kind": kind, "id": item.id}));
+    }
+    Ok((
+        content,
+        serde_json::Value::Array(rows),
+        serde_json::Value::Array(shares),
+    ))
 }
 
 async fn message_json(
@@ -1099,15 +1344,15 @@ async fn send_message(
 ) -> ApiResult<Json<serde_json::Value>> {
     require_membership(&state.db, chat_id, auth.id).await?;
     let mut tx = state.db.begin().await?;
-    let (content, attachments) = message_body(&mut tx, chat_id, auth.id, req.body).await?;
+    let (content, attachments, shares) = message_body(&mut tx, chat_id, auth.id, req.body).await?;
     if let Some(target) = req.reply_to {
         sqlx::query("SELECT id FROM messages WHERE id=$1 AND chat_id=$2 AND call_history IS NULL AND created_at > COALESCE((SELECT cleared_at FROM chat_members WHERE chat_id=$2 AND user_id=$3),'-infinity') FOR KEY SHARE")
             .bind(target).bind(chat_id).bind(auth.id).fetch_optional(&mut *tx).await?
             .ok_or_else(||ApiError::not_found("Original message no longer available"))?;
     }
     let msg_id = Uuid::now_v7();
-    sqlx::query("INSERT INTO messages (id,chat_id,sender_user_id,content,attachments,reply_to) VALUES ($1,$2,$3,$4,$5,$6)")
-        .bind(msg_id).bind(chat_id).bind(auth.id).bind(&content).bind(attachments).bind(req.reply_to)
+    sqlx::query("INSERT INTO messages (id,chat_id,sender_user_id,content,attachments,shares,reply_to) VALUES ($1,$2,$3,$4,$5,$6,$7)")
+        .bind(msg_id).bind(chat_id).bind(auth.id).bind(&content).bind(attachments).bind(shares).bind(req.reply_to)
         .execute(&mut *tx).await?;
     sqlx::query("UPDATE chats SET updated_at=NOW() WHERE id=$1")
         .bind(chat_id)
@@ -1162,11 +1407,11 @@ async fn edit_message(
 ) -> ApiResult<Json<serde_json::Value>> {
     require_membership(&state.db, chat, auth.id).await?;
     let mut tx = state.db.begin().await?;
-    let (content, attachments) = message_body(&mut tx, chat, auth.id, body).await?;
+    let (content, attachments, shares) = message_body(&mut tx, chat, auth.id, body).await?;
     let previous = own_attachments(&mut tx, chat, id, auth.id).await?;
-    let changed=sqlx::query("UPDATE messages SET content=$1, attachments=$2, edited_at=clock_timestamp(),updated_at=clock_timestamp()
-        WHERE id=$3 AND created_at > clock_timestamp()-interval '3 hours'")
-        .bind(content).bind(attachments).bind(id).execute(&mut *tx).await?;
+    let changed=sqlx::query("UPDATE messages SET content=$1, attachments=$2, shares=$3, edited_at=clock_timestamp(),updated_at=clock_timestamp()
+        WHERE id=$4 AND created_at > clock_timestamp()-interval '3 hours'")
+        .bind(content).bind(attachments).bind(shares).bind(id).execute(&mut *tx).await?;
     if changed.rows_affected() == 0 {
         return Err(ApiError::new(
             axum::http::StatusCode::FORBIDDEN,

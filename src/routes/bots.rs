@@ -1,5 +1,5 @@
 use axum::body::Body;
-use axum::extract::{Multipart, Path, State};
+use axum::extract::{Multipart, Path, Query, State};
 use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
 use axum::http::{HeaderMap, Response};
 use axum::routing::{get, post};
@@ -63,6 +63,7 @@ struct BotRow {
     trigger_mentions: bool,
     trigger_dm: bool,
     trigger_buttons: bool,
+    is_private: bool,
     created_at: chrono::DateTime<Utc>,
     updated_at: chrono::DateTime<Utc>,
 }
@@ -79,6 +80,7 @@ fn serialize_bot(b: &BotRow, include_webhook: bool) -> serde_json::Value {
         "trigger_mentions": b.trigger_mentions,
         "trigger_dm": b.trigger_dm,
         "trigger_buttons": b.trigger_buttons,
+        "is_private": b.is_private,
         "created_at": b.created_at,
         "updated_at": b.updated_at,
     });
@@ -107,20 +109,78 @@ fn validate_bot_username(raw: &str) -> ApiResult<String> {
     Ok(u)
 }
 
+#[derive(Deserialize, Default)]
+struct ListBotsQuery {
+    q: Option<String>,
+    include_public: Option<bool>,
+}
+
+pub(super) async fn has_shared_access(
+    db: &sqlx::PgPool,
+    user_id: Uuid,
+    kind: &str,
+    target_id: Uuid,
+    from_message_id: Option<Uuid>,
+) -> ApiResult<bool> {
+    let needle = serde_json::json!([{"kind": kind, "id": target_id}]);
+    let ok: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT 1 FROM messages m
+            JOIN chat_members cm ON cm.chat_id = m.chat_id AND cm.user_id = $1
+            WHERE ($2::uuid IS NULL OR m.id = $2)
+              AND (cm.cleared_at IS NULL OR m.created_at > cm.cleared_at)
+              AND m.shares @> $3::jsonb
+        )",
+    )
+    .bind(user_id)
+    .bind(from_message_id)
+    .bind(needle)
+    .fetch_one(db)
+    .await?;
+    Ok(ok)
+}
+
 async fn list_my_bots(
     State(state): State<AppState>,
     AuthenticatedUser(auth): AuthenticatedUser,
+    Query(query): Query<ListBotsQuery>,
 ) -> ApiResult<Json<Vec<serde_json::Value>>> {
-    let rows: Vec<BotRow> = sqlx::query_as(
-        "SELECT id, owner_id, username, name, description, avatar_key, token_prefix, outbound_webhook_url,
-                trigger_mentions, trigger_dm, trigger_buttons, created_at, updated_at
-         FROM bots WHERE owner_id = $1 ORDER BY created_at DESC",
-    )
-    .bind(auth.id)
-    .fetch_all(&state.db)
-    .await?;
+    let pattern = format!("%{}%", query.q.as_deref().unwrap_or("").trim().to_ascii_lowercase());
+    let include_public = query.include_public.unwrap_or(false);
+    let rows: Vec<BotRow> = if include_public {
+        sqlx::query_as(
+            "SELECT id, owner_id, username, name, description, avatar_key, token_prefix, outbound_webhook_url,
+                    trigger_mentions, trigger_dm, trigger_buttons, is_private, created_at, updated_at
+             FROM bots
+             WHERE (owner_id = $1 OR is_private = FALSE)
+               AND (LOWER(name) LIKE $2 OR LOWER(username) LIKE $2)
+             ORDER BY (owner_id = $1) DESC, LOWER(name) ASC
+             LIMIT 100",
+        )
+        .bind(auth.id)
+        .bind(&pattern)
+        .fetch_all(&state.db)
+        .await?
+    } else {
+        sqlx::query_as(
+            "SELECT id, owner_id, username, name, description, avatar_key, token_prefix, outbound_webhook_url,
+                    trigger_mentions, trigger_dm, trigger_buttons, is_private, created_at, updated_at
+             FROM bots
+             WHERE owner_id = $1
+               AND (LOWER(name) LIKE $2 OR LOWER(username) LIKE $2)
+             ORDER BY created_at DESC",
+        )
+        .bind(auth.id)
+        .bind(&pattern)
+        .fetch_all(&state.db)
+        .await?
+    };
 
-    Ok(Json(rows.iter().map(|b| serialize_bot(b, true)).collect()))
+    Ok(Json(
+        rows.iter()
+            .map(|b| serialize_bot(b, b.owner_id == auth.id || auth.is_root))
+            .collect(),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -138,6 +198,8 @@ struct CreateBotRequest {
     trigger_dm: bool,
     #[serde(default = "default_true")]
     trigger_buttons: bool,
+    #[serde(default = "default_true")]
+    is_private: bool,
 }
 
 fn default_true() -> bool {
@@ -187,8 +249,8 @@ async fn create_bot(
     let (api_token, api_token_hash, token_prefix) = issue_bot_token();
     sqlx::query(
         "INSERT INTO bots (id, owner_id, username, name, description, api_token_hash, token_prefix,
-                           outbound_webhook_url, trigger_mentions, trigger_dm, trigger_buttons)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+                           outbound_webhook_url, trigger_mentions, trigger_dm, trigger_buttons, is_private)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
     )
     .bind(bot_id)
     .bind(auth.id)
@@ -201,19 +263,20 @@ async fn create_bot(
     .bind(req.trigger_mentions)
     .bind(req.trigger_dm)
     .bind(req.trigger_buttons)
+    .bind(req.is_private)
     .execute(&state.db)
     .await?;
 
     let bot: BotRow = sqlx::query_as(
         "SELECT id, owner_id, username, name, description, avatar_key, token_prefix, outbound_webhook_url,
-                trigger_mentions, trigger_dm, trigger_buttons, created_at, updated_at
+                trigger_mentions, trigger_dm, trigger_buttons, is_private, created_at, updated_at
          FROM bots WHERE id = $1",
     )
     .bind(bot_id)
     .fetch_one(&state.db)
     .await?;
 
-    let dm_chat_id = ensure_owner_bot_dm(&state.db, bot.id, auth.id, &bot.name).await?;
+    let dm_chat_id = ensure_user_bot_dm(&state.db, bot.id, auth.id, &bot.name).await?;
 
     let mut out = serialize_bot(&bot, true);
     out["api_token"] = serde_json::json!(api_token);
@@ -221,26 +284,43 @@ async fn create_bot(
     Ok(Json(out))
 }
 
+#[derive(Deserialize, Default)]
+struct OpenBotRequest {
+    from_message_id: Option<Uuid>,
+}
+
 async fn open_bot_chat(
     State(state): State<AppState>,
     AuthenticatedUser(auth): AuthenticatedUser,
     Path(bot_id): Path<Uuid>,
+    body: Option<Json<OpenBotRequest>>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let name:String=sqlx::query_scalar("SELECT name FROM bots WHERE id=$1 AND owner_id=$2")
-        .bind(bot_id).bind(auth.id).fetch_optional(&state.db).await?
-        .ok_or_else(||ApiError::not_found("Bot not found"))?;
-    let chat = ensure_owner_bot_dm(&state.db,bot_id,auth.id,&name).await?;
-    super::chats::restore_chat(&state,auth.id,chat).await?;
-    Ok(Json(serde_json::json!({"id":chat})))
+    let row: Option<(Uuid, String, bool)> =
+        sqlx::query_as("SELECT owner_id, name, is_private FROM bots WHERE id = $1")
+            .bind(bot_id)
+            .fetch_optional(&state.db)
+            .await?;
+    let (owner_id, name, is_private) = row.ok_or_else(|| ApiError::not_found("Bot not found"))?;
+    let from_message_id = body.and_then(|Json(req)| req.from_message_id);
+    let allowed = owner_id == auth.id
+        || !is_private
+        || (from_message_id.is_some()
+            && has_shared_access(&state.db, auth.id, "bot", bot_id, from_message_id).await?);
+    if !allowed {
+        return Err(ApiError::forbidden("This bot is private"));
+    }
+    let chat = ensure_user_bot_dm(&state.db, bot_id, auth.id, &name).await?;
+    super::chats::restore_chat(&state, auth.id, chat).await?;
+    Ok(Json(serde_json::json!({"id": chat})))
 }
 
-async fn ensure_owner_bot_dm(
+async fn ensure_user_bot_dm(
     db: &sqlx::PgPool,
     bot_id: Uuid,
-    owner_id: Uuid,
+    user_id: Uuid,
     bot_name: &str,
 ) -> ApiResult<Uuid> {
-    let direct_key = format!("bot:{bot_id}:{owner_id}");
+    let direct_key = format!("bot:{bot_id}:{user_id}");
     if let Some((chat_id,)) =
         sqlx::query_as::<_, (Uuid,)>("SELECT id FROM chats WHERE direct_key = $1")
             .bind(&direct_key)
@@ -265,7 +345,7 @@ async fn ensure_owner_bot_dm(
         "INSERT INTO chat_members (chat_id, user_id, is_founder) VALUES ($1, $2, TRUE) ON CONFLICT DO NOTHING",
     )
     .bind(chat_id)
-    .bind(owner_id)
+    .bind(user_id)
     .execute(&mut *tx)
     .await?;
     sqlx::query(
@@ -273,7 +353,7 @@ async fn ensure_owner_bot_dm(
     )
     .bind(chat_id)
     .bind(bot_id)
-    .bind(owner_id)
+    .bind(user_id)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -287,7 +367,7 @@ async fn get_bot(
 ) -> ApiResult<Json<serde_json::Value>> {
     let bot: BotRow = sqlx::query_as(
         "SELECT id, owner_id, username, name, description, avatar_key, token_prefix, outbound_webhook_url,
-                trigger_mentions, trigger_dm, trigger_buttons, created_at, updated_at
+                trigger_mentions, trigger_dm, trigger_buttons, is_private, created_at, updated_at
          FROM bots WHERE id = $1",
     )
     .bind(bot_id)
@@ -306,6 +386,7 @@ struct UpdateBotRequest {
     trigger_mentions: Option<bool>,
     trigger_dm: Option<bool>,
     trigger_buttons: Option<bool>,
+    is_private: Option<bool>,
 }
 
 async fn update_bot(
@@ -316,7 +397,7 @@ async fn update_bot(
 ) -> ApiResult<Json<serde_json::Value>> {
     let bot: BotRow = sqlx::query_as(
         "SELECT id, owner_id, username, name, description, avatar_key, token_prefix, outbound_webhook_url,
-                trigger_mentions, trigger_dm, trigger_buttons, created_at, updated_at
+                trigger_mentions, trigger_dm, trigger_buttons, is_private, created_at, updated_at
          FROM bots WHERE id = $1",
     )
     .bind(bot_id)
@@ -370,8 +451,8 @@ async fn update_bot(
     sqlx::query(
         "UPDATE bots
          SET username = $1, name = $2, description = $3, outbound_webhook_url = $4,
-             trigger_mentions = $5, trigger_dm = $6, trigger_buttons = $7, updated_at = NOW()
-         WHERE id = $8",
+             trigger_mentions = $5, trigger_dm = $6, trigger_buttons = $7, is_private = $8, updated_at = NOW()
+         WHERE id = $9",
     )
     .bind(&username)
     .bind(&name)
@@ -380,14 +461,15 @@ async fn update_bot(
     .bind(req.trigger_mentions.unwrap_or(bot.trigger_mentions))
     .bind(req.trigger_dm.unwrap_or(bot.trigger_dm))
     .bind(req.trigger_buttons.unwrap_or(bot.trigger_buttons))
+    .bind(req.is_private.unwrap_or(bot.is_private))
     .bind(bot_id)
     .execute(&state.db)
     .await?;
 
-    let direct_key = format!("bot:{bot_id}:{}", bot.owner_id);
-    let _ = sqlx::query("UPDATE chats SET name = $1, updated_at = NOW() WHERE direct_key = $2")
+    let direct_prefix = format!("bot:{bot_id}:%");
+    let _ = sqlx::query("UPDATE chats SET name = $1, updated_at = NOW() WHERE direct_key LIKE $2")
         .bind(&name)
-        .bind(&direct_key)
+        .bind(&direct_prefix)
         .execute(&state.db)
         .await;
 
@@ -408,15 +490,34 @@ async fn delete_bot(
     if owner_id != auth.id && !auth.is_root {
         return Err(ApiError::forbidden("Only the bot owner can delete this bot"));
     }
-    let direct_key = format!("bot:{bot_id}:{owner_id}");
-    let _ = sqlx::query("DELETE FROM chats WHERE direct_key = $1")
-        .bind(&direct_key)
+    let direct_prefix = format!("bot:{bot_id}:%");
+    let affected: Vec<(Uuid, Uuid)> = sqlx::query_as(
+        "SELECT c.id, cm.user_id FROM chats c
+         JOIN chat_members cm ON cm.chat_id = c.id
+         WHERE c.direct_key LIKE $1",
+    )
+    .bind(&direct_prefix)
+    .fetch_all(&state.db)
+    .await
+    .unwrap_or_default();
+    let _ = sqlx::query("DELETE FROM chats WHERE direct_key LIKE $1")
+        .bind(&direct_prefix)
         .execute(&state.db)
         .await;
     sqlx::query("DELETE FROM bots WHERE id = $1")
         .bind(bot_id)
         .execute(&state.db)
         .await?;
+    for (chat_id, user_id) in affected {
+        state
+            .ws
+            .broadcast_to(
+                &[user_id],
+                "chat.preferences",
+                serde_json::json!({"chat_ids": [chat_id], "action": "delete"}),
+            )
+            .await;
+    }
     if let Some(key) = avatar_key {
         let _ = state.storage.delete(&key).await;
     }
@@ -580,7 +681,7 @@ async fn inbound_bot_webhook(
             }
             cid
         }
-        None => ensure_owner_bot_dm(&state.db, bot_id, owner_id, &bot_name).await?,
+        None => ensure_user_bot_dm(&state.db, bot_id, owner_id, &bot_name).await?,
     };
 
     if let Some(edit_id) = req.update_message_id {
@@ -855,6 +956,12 @@ pub fn dispatch_bot_message_triggers(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bot_defaults_to_private() {
+        let req: CreateBotRequest = serde_json::from_value(serde_json::json!({"name": "Helper"})).unwrap();
+        assert!(req.is_private);
+    }
 
     #[test]
     fn auto_logins_differ_for_bots_created_in_the_same_millisecond() {

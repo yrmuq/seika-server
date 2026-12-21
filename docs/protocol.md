@@ -15,15 +15,16 @@ All identifiers are UUIDv7 strings. No domain names are persisted in database re
 - `GET /api/v1/users` — Search/list active users.
 - `GET /api/v1/users/:id/avatar`, `GET /api/v1/files/:id` — Authenticated relative media download.
 - `POST /api/v1/files` — Multipart encrypted file upload (enforces `MAX_FILE_SIZE_MB` and `FILE_TTL_DAYS`).
-- `GET /api/v1/chats`, `POST /api/v1/chats/direct`, `POST /api/v1/chats/group` — List/create direct or group chats (`governance_mode: "owner" | "communist"`).
+- `GET /api/v1/chats`, `GET /api/v1/chats/discover?q=...`, `POST /api/v1/chats/direct`, `POST /api/v1/chats/group` — List/discover/create direct or group chats (`governance_mode: "owner" | "communist"`, `is_private` defaults to `true`).
+- `POST /api/v1/chats/:id/join` — Join a public group or a private group referenced by `from_message_id` share card.
 - `POST /api/v1/chats/actions` — Batch per-member chat preferences (`mute` with `seconds` in `-1 | 0 | 3600 | 28800 | 86400`, `unread`, `open`, `delete`). Direct chats clear and hide history only for the caller; groups are left (or deleted if sole member).
 - `GET /api/v1/chats/:id`, `PATCH /api/v1/chats/:id`, `POST /api/v1/chats/:id/avatar` — Inspect or (in `owner` mode) update group metadata.
 - `POST /api/v1/chats/:id/members`, `DELETE /api/v1/chats/:id/members/:user_id`, `POST /api/v1/chats/:id/bots`, `DELETE /api/v1/chats/:id/bots/:bot_id` — Direct membership management (only `owner` mode).
 - `POST /api/v1/chats/:id/leave` — Leave group. In `owner` mode, creator must pass `action: "transfer"` (`new_owner_id`), `action: "convert_communist"`, or `action: "delete"` (if sole member).
-- `GET /api/v1/chats/:id/messages`, `POST /api/v1/chats/:id/messages` — Paginated history and message sending (text + attachments).
-- `GET /api/v1/chats/:id/votes`, `POST /api/v1/chats/:id/votes`, `POST /api/v1/votes/:id/options`, `POST /api/v1/votes/:id/cast` — Communist group voting (`add_member`, `remove_member`, `add_bot`, `remove_bot`, `change_name`, `change_avatar`).
+- `GET /api/v1/chats/:id/messages`, `POST /api/v1/chats/:id/messages` — Paginated history and message sending (text, attachments, and validated `shares` group/bot cards).
+- `GET /api/v1/chats/:id/votes`, `POST /api/v1/chats/:id/votes`, `POST /api/v1/votes/:id/options`, `POST /api/v1/votes/:id/cast` — Communist group voting (`add_member`, `remove_member`, `add_bot`, `remove_bot`, `change_name`, `change_avatar`, `change_privacy`).
 - `POST /api/v1/chats/:id/call/start`, `POST /api/v1/chats/:id/call/join`, `POST /api/v1/chats/:id/call/leave`, `GET /api/v1/chats/:id/call` — Skype-style group/DM calls with LiveKit token minting and E2EE room key coordination.
-- `GET /api/v1/bots`, `POST /api/v1/bots`, `PATCH /api/v1/bots/:id`, `DELETE /api/v1/bots/:id`, `POST /api/v1/bots/:id/avatar`, `POST /api/v1/bots/:id/open`, `POST /api/v1/bots/:id/reroll-token` — User-owned bot management and reopening hidden owner bot DMs.
+- `GET /api/v1/bots` (`?q=...&include_public=true`), `POST /api/v1/bots`, `PATCH /api/v1/bots/:id`, `DELETE /api/v1/bots/:id`, `POST /api/v1/bots/:id/avatar`, `POST /api/v1/bots/:id/open`, `POST /api/v1/bots/:id/reroll-token` — User-owned and public bot discovery (`is_private` defaults to `true`), DM opening (including via `from_message_id` share card), and full DM cleanup on bot delete.
 - `POST /api/v1/webhooks/bot/:username_or_uuid` — Inbound bot webhook (`Authorization: Bearer <token>`) supporting Markdown, interactive `buttons`, and `update_message_id`.
 - `POST /api/v1/messages/:id/actions/:action_id` — Trigger interactive bot button -> signed HMAC-SHA256 outbound webhook (`X-Seika-Signature`, `X-Seika-Timestamp`, `X-Seika-Event: action_click`).
 - `PUT /api/v1/push/device` — Register client push preference (`websocket` | `ntfy` | `firebase`) and device token/topic.

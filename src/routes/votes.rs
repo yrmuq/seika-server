@@ -61,6 +61,7 @@ struct VoteRow {
     created_by: Option<Uuid>,
     target_user_id: Option<Uuid>,
     target_bot_id: Option<Uuid>,
+    target_private: Option<bool>,
     status: String,
     winning_option_id: Option<Uuid>,
     expires_at: chrono::DateTime<Utc>,
@@ -116,6 +117,7 @@ async fn load_vote_detail(state: &AppState, vote: VoteRow) -> ApiResult<serde_js
         "created_by": vote.created_by,
         "target_user_id": vote.target_user_id,
         "target_bot_id": vote.target_bot_id,
+        "target_private": vote.target_private,
         "status": vote.status,
         "winning_option_id": vote.winning_option_id,
         "yes_votes": yes_count,
@@ -143,7 +145,7 @@ async fn list_votes(
 ) -> ApiResult<Json<Vec<serde_json::Value>>> {
     require_membership(&state.db, chat_id, auth.id).await?;
     let rows: Vec<VoteRow> = sqlx::query_as(
-        "SELECT id, chat_id, kind, created_by, target_user_id, target_bot_id, status,
+        "SELECT id, chat_id, kind, created_by, target_user_id, target_bot_id, target_private, status,
                 winning_option_id, expires_at, resolved_at, created_at
          FROM group_votes
          WHERE chat_id = $1
@@ -163,9 +165,10 @@ async fn list_votes(
 
 #[derive(Deserialize)]
 struct CreateVoteRequest {
-    kind: String, // add_member | remove_member | add_bot | remove_bot | change_name | change_avatar
+    kind: String, // add_member | remove_member | add_bot | remove_bot | change_name | change_avatar | change_privacy
     target_user_id: Option<Uuid>,
     target_bot_id: Option<Uuid>,
+    target_private: Option<bool>,
     initial_name: Option<String>,
 }
 
@@ -211,7 +214,13 @@ async fn create_vote(
     let kind = req.kind.trim().to_ascii_lowercase();
     if !matches!(
         kind.as_str(),
-        "add_member" | "remove_member" | "add_bot" | "remove_bot" | "change_name" | "change_avatar"
+        "add_member"
+            | "remove_member"
+            | "add_bot"
+            | "remove_bot"
+            | "change_name"
+            | "change_avatar"
+            | "change_privacy"
     ) {
         return Err(ApiError::vote_invalid("Unsupported vote kind"));
     }
@@ -225,6 +234,11 @@ async fn create_vote(
         "add_bot" | "remove_bot" => {
             if req.target_bot_id.is_none() {
                 return Err(ApiError::vote_invalid("target_bot_id is required"));
+            }
+        }
+        "change_privacy" => {
+            if req.target_private.is_none() {
+                return Err(ApiError::vote_invalid("target_private is required"));
             }
         }
         "change_name" => {
@@ -243,8 +257,8 @@ async fn create_vote(
 
     let mut tx = state.db.begin().await?;
     sqlx::query(
-        "INSERT INTO group_votes (id, chat_id, kind, created_by, target_user_id, target_bot_id, expires_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        "INSERT INTO group_votes (id, chat_id, kind, created_by, target_user_id, target_bot_id, target_private, expires_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
     )
     .bind(vote_id)
     .bind(chat_id)
@@ -252,6 +266,7 @@ async fn create_vote(
     .bind(auth.id)
     .bind(req.target_user_id)
     .bind(req.target_bot_id)
+    .bind(req.target_private)
     .bind(expires_at)
     .execute(&mut *tx)
     .await?;
@@ -279,7 +294,7 @@ async fn create_vote(
         .await?;
     } else if matches!(
         kind.as_str(),
-        "add_member" | "remove_member" | "add_bot" | "remove_bot"
+        "add_member" | "remove_member" | "add_bot" | "remove_bot" | "change_privacy"
     ) {
         // Initiator automatically casts a yes vote
         sqlx::query(
@@ -296,13 +311,13 @@ async fn create_vote(
     // Check immediate resolution (e.g., 1-member edge case or fast majority)
     if matches!(
         kind.as_str(),
-        "add_member" | "remove_member" | "add_bot" | "remove_bot"
+        "add_member" | "remove_member" | "add_bot" | "remove_bot" | "change_privacy"
     ) {
         let _ = try_resolve_binary_vote(&state, vote_id).await?;
     }
 
     let vote: VoteRow = sqlx::query_as(
-        "SELECT id, chat_id, kind, created_by, target_user_id, target_bot_id, status,
+        "SELECT id, chat_id, kind, created_by, target_user_id, target_bot_id, target_private, status,
                 winning_option_id, expires_at, resolved_at, created_at
          FROM group_votes WHERE id = $1",
     )
@@ -330,7 +345,7 @@ async fn add_text_option(
     Json(req): Json<AddTextOptionRequest>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let vote: VoteRow = sqlx::query_as(
-        "SELECT id, chat_id, kind, created_by, target_user_id, target_bot_id, status,
+        "SELECT id, chat_id, kind, created_by, target_user_id, target_bot_id, target_private, status,
                 winning_option_id, expires_at, resolved_at, created_at
          FROM group_votes WHERE id = $1",
     )
@@ -391,7 +406,7 @@ async fn add_avatar_option(
     mut multipart: Multipart,
 ) -> ApiResult<Json<serde_json::Value>> {
     let vote: VoteRow = sqlx::query_as(
-        "SELECT id, chat_id, kind, created_by, target_user_id, target_bot_id, status,
+        "SELECT id, chat_id, kind, created_by, target_user_id, target_bot_id, target_private, status,
                 winning_option_id, expires_at, resolved_at, created_at
          FROM group_votes WHERE id = $1",
     )
@@ -458,7 +473,7 @@ async fn cast_ballot(
     Json(req): Json<CastBallotRequest>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let vote: VoteRow = sqlx::query_as(
-        "SELECT id, chat_id, kind, created_by, target_user_id, target_bot_id, status,
+        "SELECT id, chat_id, kind, created_by, target_user_id, target_bot_id, target_private, status,
                 winning_option_id, expires_at, resolved_at, created_at
          FROM group_votes WHERE id = $1",
     )
@@ -513,7 +528,7 @@ async fn cast_ballot(
     }
 
     let updated: VoteRow = sqlx::query_as(
-        "SELECT id, chat_id, kind, created_by, target_user_id, target_bot_id, status,
+        "SELECT id, chat_id, kind, created_by, target_user_id, target_bot_id, target_private, status,
                 winning_option_id, expires_at, resolved_at, created_at
          FROM group_votes WHERE id = $1",
     )
@@ -535,7 +550,7 @@ async fn cast_ballot(
 async fn try_resolve_binary_vote(state: &AppState, vote_id: Uuid) -> ApiResult<bool> {
     let mut tx = state.db.begin().await?;
     let vote: Option<VoteRow> = sqlx::query_as(
-        "SELECT id, chat_id, kind, created_by, target_user_id, target_bot_id, status,
+        "SELECT id, chat_id, kind, created_by, target_user_id, target_bot_id, target_private, status,
                 winning_option_id, expires_at, resolved_at, created_at
          FROM group_votes WHERE id = $1 AND status = 'open' FOR UPDATE",
     )
@@ -578,6 +593,16 @@ async fn try_resolve_binary_vote(state: &AppState, vote_id: Uuid) -> ApiResult<b
                 .execute(&mut *tx)
                 .await?;
             tx.commit().await?;
+            if let Ok(members) = chat_member_ids(&state.db, vote.chat_id).await {
+                state
+                    .ws
+                    .broadcast_to(
+                        &members,
+                        "chat.updated",
+                        serde_json::json!({"chat_id": vote.chat_id}),
+                    )
+                    .await;
+            }
             Ok(true)
         }
     }
@@ -631,6 +656,15 @@ async fn apply_binary_vote_effect(
                     .await?;
             }
         }
+        "change_privacy" => {
+            if let Some(is_private) = vote.target_private {
+                sqlx::query("UPDATE chats SET is_private = $1, updated_at = NOW() WHERE id = $2")
+                    .bind(is_private)
+                    .bind(vote.chat_id)
+                    .execute(&mut **tx)
+                    .await?;
+            }
+        }
         _ => {}
     }
     Ok(())
@@ -639,7 +673,7 @@ async fn apply_binary_vote_effect(
 /// Periodic background worker to finalize expired votes (plurality winner for name/avatar, expiry for binary).
 pub async fn finalize_expired_votes(state: &AppState) {
     let expired: Vec<VoteRow> = match sqlx::query_as(
-        "SELECT id, chat_id, kind, created_by, target_user_id, target_bot_id, status,
+        "SELECT id, chat_id, kind, created_by, target_user_id, target_bot_id, target_private, status,
                 winning_option_id, expires_at, resolved_at, created_at
          FROM group_votes
          WHERE status = 'open' AND expires_at <= NOW()",
