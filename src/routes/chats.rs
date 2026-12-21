@@ -214,9 +214,7 @@ async fn load_chat_detail(
             "is_founder": m.is_founder,
             "joined_at": m.joined_at,"last_read_at":m.last_read_at,
             "last_seen_at": m.last_seen_at,
-            "last_seen_form": if chat.kind=="direct" && !is_bot_dm {Some(match m.gender.as_str(){
-              "female"=>"feminine","other"=>"plural",_=>"masculine"
-            })} else {None},
+            "last_seen_form": (chat.kind=="direct" && !is_bot_dm).then(|| super::users::last_seen_form(&m.gender)),
             "online": state.ws.is_online(m.user_id),
             "eligible_owner_successor": m.last_seen_at >= active_cutoff,
         })).collect::<Vec<_>>(),

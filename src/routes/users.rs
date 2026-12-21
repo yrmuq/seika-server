@@ -83,21 +83,31 @@ pub(super) fn validate_gender(value: Option<&str>) -> ApiResult<&str> {
     }
 }
 
-// Notify only direct contacts. Fetch the localized status form through the chat API.
+pub(super) fn last_seen_form(gender: &str) -> &'static str {
+    match gender {
+        "female" => "feminine",
+        "other" => "plural",
+        _ => "masculine",
+    }
+}
+
+// Send only what direct contacts need to update the status without refetching their chats.
 pub(super) async fn notify_contacts(state: &AppState, id: Uuid) {
-    if let Ok(ids) = sqlx::query_scalar::<_, Uuid>(
-        "SELECT DISTINCT peer.user_id FROM chat_members me
-      JOIN chats c ON c.id=me.chat_id JOIN chat_members peer ON peer.chat_id=c.id
-      WHERE me.user_id=$1 AND c.kind='direct' AND peer.user_id<>$1",
+    let row = sqlx::query_as::<_, (Vec<Uuid>, chrono::DateTime<Utc>, String)>(
+        "SELECT ARRAY(SELECT DISTINCT peer.user_id FROM chat_members me
+          JOIN chats c ON c.id=me.chat_id JOIN chat_members peer ON peer.chat_id=c.id
+          WHERE me.user_id=$1 AND c.kind='direct' AND peer.user_id<>$1),
+          last_seen_at, gender FROM users WHERE id=$1",
     )
     .bind(id)
-    .fetch_all(&state.db)
-    .await
-    {
-        state
-            .ws
-            .broadcast_to(&ids, "presence.changed", serde_json::json!({"user_id":id}))
-            .await;
+    .fetch_optional(&state.db)
+    .await;
+    if let Ok(Some((ids, seen, gender))) = row {
+        let data = serde_json::json!({
+            "user_id": id, "online": state.ws.is_online(id),
+            "last_seen_at": seen, "last_seen_form": last_seen_form(&gender)
+        });
+        state.ws.broadcast_to(&ids, "presence.changed", data).await;
     }
 }
 

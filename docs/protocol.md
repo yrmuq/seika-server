@@ -45,3 +45,5 @@ Bound to `ADMIN_BIND_ADDR` only by default; requires `root` JWT with verified TO
 - `GET/DELETE /admin/api/v1/chats`, `GET/DELETE /admin/api/v1/bots`
 - `GET /admin/api/v1/audit`
 - `GET /admin/languages/:file` — Serves `English.ini` / `Russian.ini`.
+
+Direct contacts receive `presence.changed` with `user_id`, `online`, `last_seen_at` and `last_seen_form`. The owner’s sessions receive `profile.updated` with the selected gender.
