@@ -78,10 +78,18 @@ Content-Type: application/json
 
 | Field | Required | Type | Description |
 |---|---|---|---|
-| `content` | Yes | string | Message body (`1..16000` characters). Clients render Markdown and safe inert HTML. |
+| `content` | Conditional | string | Message body (`0..16000` characters; required unless `attachment_ids` or `card` is provided). Clients render Markdown, `<details><summary>` collapsible blocks, and safe inert HTML. |
 | `chat_id` | No | UUID | Target chat ID. Omit to post to the owner's direct chat with the bot. Pass the incoming event's `chat_id` to reply in the same chat. |
-| `buttons` | No | array | Up to `16` interactive buttons attached below the message. |
-| `update_message_id` | No | UUID | Existing message ID previously sent by this bot in the same `chat_id` to update `content` and `buttons` in place. |
+| `attachment_ids` | No | UUID[] | File IDs (alias `attachments`, max `16`) previously uploaded via `POST /api/v1/webhooks/bot/<id>/files` for the same `chat_id`. |
+| `card` | No | object | Structured embed card: `{ title?, severity?: "info" \| "success" \| "warning" \| "critical", fields?: [{ label, value }], footer? }`. |
+| `buttons` | No | array | Up to `16` interactive or link buttons attached below the message. |
+| `reply_to` | No | UUID | Existing message ID in the target chat to reply to. |
+| `external_id` | No | string | Optional bot-scoped idempotency key (up to `128` chars, unique per `(bot, chat_id, external_id)`). |
+| `on_conflict` | No | string | Behavior when `external_id` already exists: `"update"` (default, updates message in place) or `"ignore"` (returns existing message with `deduplicated: true`). |
+| `update_message_id` | No | UUID | Existing message ID previously sent by this bot in the same `chat_id` to update `content`, `buttons`, `card`, and `attachments` in place. |
+| `priority` | No | string | Push priority: `"silent"` (no push), `"normal"` (default), `"high"`, or `"critical"` (high-priority channel; bypasses chat mute only when the bot owner enables `allow_critical_push`). |
+| `push_title` / `push_body` | No | string | Optional plain-text push notification title/body overrides. |
+| `collapse_key` | No | string | Optional key (up to `64` chars) to collapse repeated notifications for the same topic. |
 
 **Button object schema (`buttons[]`):**
 
@@ -90,8 +98,18 @@ Content-Type: application/json
 | `id` | Yes | string | Action identifier returned as `action_id` when clicked. |
 | `label` | Yes | string | Button text shown to users. |
 | `style` | No | string | `"secondary"` (default), `"primary"`, or `"danger"`. |
+| `url` | No | string | Optional `http://` or `https://` URL. Link buttons open directly in the user's browser without calling the bot webhook. |
+| `row` | No | integer | Optional row index (`0..255`) to group buttons side by side in the same row. |
+| `disabled` | No | boolean | Renders the button disabled and rejects clicks. |
 | `payload` | No | any JSON | Arbitrary JSON echoed back on `action_click`. |
 | `confirm` | No | string | Optional confirmation prompt displayed before sending the click. |
+
+**Additional bot webhook endpoints (same `Authorization: Bearer token_...`):**
+
+- `POST /api/v1/webhooks/bot/<username_or_uuid>/files` — Multipart upload (`file` + optional `chat_id`, defaulting to owner DM). Returns `{ "id", "chat_id", "filename", "content_type", "size_bytes", "url", "expires_at" }`.
+- `GET /api/v1/webhooks/bot/<username_or_uuid>/chats` — Lists all chats the bot belongs to (`id`, `kind`, `name`, `is_owner_dm`).
+- `DELETE /api/v1/webhooks/bot/<username_or_uuid>/messages/<message_id>` — Deletes a message previously sent by this bot.
+- `GET /api/v1/webhooks/bot/<username_or_uuid>/errors` — Returns the last 20 outbound webhook delivery errors for diagnostics.
 
 **Example — send a message with buttons:**
 
@@ -127,7 +145,7 @@ Content-Type: application/json
 }
 ```
 
-**Response (`200 OK`):** returns the created or updated message JSON including `"id"` (save this if you plan to edit it later with `update_message_id`), `"chat_id"`, `"sender_bot_id"`, `"sender_name"`, `"content"`, `"buttons"`, and timestamps. Bot inbound webhooks currently accept JSON messages/buttons/edits only (no binary file uploads).
+**Response (`200 OK`):** returns the created or updated message JSON including `"id"`, `"chat_id"`, `"sender_bot_id"`, `"sender_name"`, `"content"`, `"attachments"`, `"buttons"`, `"card"`, `"external_id"`, `"deduplicated"`, `"updated"`, and `"push_sent"`.
 
 ### 3. Receiving Events (Seika → n8n)
 
@@ -193,9 +211,9 @@ Any response body returned to a `message` event is ignored. To reply, call `POST
 }
 ```
 
-**Synchronous response to `action_click` (optional):**
+**Synchronous or async response to `action_click` (optional):**
 
-If the webhook responds with HTTP `200` and a JSON body, Seika immediately applies the update to the clicked message without requiring a second API call (all fields are optional; an empty `200 OK` simply acknowledges the click):
+If the webhook responds with HTTP `200` (or `202 Accepted` for long-running n8n workflows that will update the card later via `external_id` / `update_message_id`) and an optional JSON body, Seika immediately applies any returned fields (`update_content`, `update_buttons`, `update_card`, `ephemeral_notice`). Outbound `message` triggers retry transient network/5xx errors up to 3 times; `action_click` is never retried to avoid duplicate side effects. Failures are recorded in `GET /api/v1/webhooks/bot/<username_or_uuid>/errors`.
 
 ```json
 {

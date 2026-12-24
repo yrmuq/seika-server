@@ -12,7 +12,10 @@ use crate::state::{AppState, AuthenticatedUser};
 
 pub fn routes() -> Router<AppState> {
     Router::new()
-        .route("/api/v1/chats/{id}/votes", get(list_votes).post(create_vote))
+        .route(
+            "/api/v1/chats/{id}/votes",
+            get(list_votes).post(create_vote),
+        )
         .route("/api/v1/votes/{id}/options", post(add_text_option))
         .route("/api/v1/votes/{id}/options/avatar", post(add_avatar_option))
         .route("/api/v1/votes/{id}/cast", post(cast_ballot))
@@ -363,7 +366,9 @@ async fn add_text_option(
 
     let text = req.value_text.trim();
     if text.is_empty() || text.len() > 80 {
-        return Err(ApiError::vote_invalid("Option name must be 1..80 characters"));
+        return Err(ApiError::vote_invalid(
+            "Option name must be 1..80 characters",
+        ));
     }
 
     let opt_id = Uuid::now_v7();
@@ -391,7 +396,14 @@ async fn add_text_option(
     .await?;
 
     let detail = load_vote_detail(&state, vote).await?;
-    let members = chat_member_ids(&state.db, detail["chat_id"].as_str().and_then(|s| Uuid::parse_str(s).ok()).unwrap_or_default()).await?;
+    let members = chat_member_ids(
+        &state.db,
+        detail["chat_id"]
+            .as_str()
+            .and_then(|s| Uuid::parse_str(s).ok())
+            .unwrap_or_default(),
+    )
+    .await?;
     state
         .ws
         .broadcast_to(&members, "vote.updated", detail.clone())
@@ -498,7 +510,9 @@ async fn cast_ballot(
                 .fetch_optional(&state.db)
                 .await?;
         if exists.is_none() {
-            return Err(ApiError::vote_invalid("Option does not belong to this vote"));
+            return Err(ApiError::vote_invalid(
+                "Option does not belong to this vote",
+            ));
         }
         sqlx::query(
             "INSERT INTO group_vote_ballots (vote_id, user_id, option_id, cast_at)
@@ -579,19 +593,23 @@ async fn try_resolve_binary_vote(state: &AppState, vote_id: Uuid) -> ApiResult<b
     match evaluate_binary_vote(yes as usize, no as usize, total_members as usize) {
         BinaryVoteOutcome::Open => Ok(false),
         BinaryVoteOutcome::Rejected => {
-            sqlx::query("UPDATE group_votes SET status = 'rejected', resolved_at = NOW() WHERE id = $1")
-                .bind(vote_id)
-                .execute(&mut *tx)
-                .await?;
+            sqlx::query(
+                "UPDATE group_votes SET status = 'rejected', resolved_at = NOW() WHERE id = $1",
+            )
+            .bind(vote_id)
+            .execute(&mut *tx)
+            .await?;
             tx.commit().await?;
             Ok(true)
         }
         BinaryVoteOutcome::Passed => {
             apply_binary_vote_effect(&mut tx, &vote).await?;
-            sqlx::query("UPDATE group_votes SET status = 'passed', resolved_at = NOW() WHERE id = $1")
-                .bind(vote_id)
-                .execute(&mut *tx)
-                .await?;
+            sqlx::query(
+                "UPDATE group_votes SET status = 'passed', resolved_at = NOW() WHERE id = $1",
+            )
+            .bind(vote_id)
+            .execute(&mut *tx)
+            .await?;
             tx.commit().await?;
             if let Ok(members) = chat_member_ids(&state.db, vote.chat_id).await {
                 state

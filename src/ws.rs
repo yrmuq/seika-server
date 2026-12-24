@@ -65,7 +65,12 @@ impl WsHub {
             .unwrap_or(false)
     }
 
-    pub async fn broadcast_to(&self, targets: &[Uuid], event_type: &str, payload: serde_json::Value) {
+    pub async fn broadcast_to(
+        &self,
+        targets: &[Uuid],
+        event_type: &str,
+        payload: serde_json::Value,
+    ) {
         if targets.is_empty() {
             return;
         }

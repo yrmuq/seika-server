@@ -1,7 +1,7 @@
 use axum::body::Body;
 use axum::extract::{Path, State};
-use axum::http::header::CONTENT_TYPE;
 use axum::http::Response;
+use axum::http::header::CONTENT_TYPE;
 use axum::routing::{delete, get, patch};
 use axum::{Json, Router};
 use chrono::{Duration, Utc};
@@ -23,8 +23,14 @@ pub fn routes() -> Router<AppState> {
         .route("/admin/languages/{file}", get(serve_language))
         .route("/admin/api/v1/overview", get(overview))
         .route("/admin/api/v1/users", get(list_users).post(create_user))
-        .route("/admin/api/v1/users/{id}", patch(update_user).delete(delete_user))
-        .route("/admin/api/v1/invites", get(list_invites).post(create_invite))
+        .route(
+            "/admin/api/v1/users/{id}",
+            patch(update_user).delete(delete_user),
+        )
+        .route(
+            "/admin/api/v1/invites",
+            get(list_invites).post(create_invite),
+        )
         .route("/admin/api/v1/invites/{id}", delete(delete_invite))
         .route("/admin/api/v1/chats", get(list_chats))
         .route("/admin/api/v1/chats/{id}", delete(delete_chat))
@@ -85,10 +91,9 @@ async fn overview(
     let (bots_count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM bots")
         .fetch_one(&state.db)
         .await?;
-    let (active_calls,): (i64,) =
-        sqlx::query_as("SELECT COUNT(*) FROM calls WHERE active = TRUE")
-            .fetch_one(&state.db)
-            .await?;
+    let (active_calls,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM calls WHERE active = TRUE")
+        .fetch_one(&state.db)
+        .await?;
     let (open_invites,): (i64,) = sqlx::query_as(
         "SELECT COUNT(*) FROM invites WHERE used_at IS NULL AND (expires_at IS NULL OR expires_at > NOW())",
     )
@@ -433,17 +438,23 @@ async fn list_chats(
     State(state): State<AppState>,
     RootUser(_root): RootUser,
 ) -> ApiResult<Json<Vec<serde_json::Value>>> {
-    let rows: Vec<(Uuid, String, Option<String>, String, i64, chrono::DateTime<Utc>)> =
-        sqlx::query_as(
-            "SELECT c.id, c.kind, c.name, c.governance_mode, COUNT(cm.user_id), c.created_at
+    let rows: Vec<(
+        Uuid,
+        String,
+        Option<String>,
+        String,
+        i64,
+        chrono::DateTime<Utc>,
+    )> = sqlx::query_as(
+        "SELECT c.id, c.kind, c.name, c.governance_mode, COUNT(cm.user_id), c.created_at
              FROM chats c
              LEFT JOIN chat_members cm ON cm.chat_id = c.id
              GROUP BY c.id
              ORDER BY c.created_at DESC
              LIMIT 100",
-        )
-        .fetch_all(&state.db)
-        .await?;
+    )
+    .fetch_all(&state.db)
+    .await?;
 
     Ok(Json(
         rows.into_iter()

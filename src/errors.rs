@@ -113,7 +113,9 @@ impl ApiError {
         Self::new(
             StatusCode::FORBIDDEN,
             "SEIKA-SRV-2005",
-            format!("Members must belong to the group for at least {hours} hours before starting a vote"),
+            format!(
+                "Members must belong to the group for at least {hours} hours before starting a vote"
+            ),
         )
     }
 

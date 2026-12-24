@@ -196,10 +196,12 @@ async fn change_password(
         .await?;
 
     // Revoke existing refresh sessions on password change
-    sqlx::query("UPDATE refresh_sessions SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL")
-        .bind(auth.id)
-        .execute(&state.db)
-        .await?;
+    sqlx::query(
+        "UPDATE refresh_sessions SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL",
+    )
+    .bind(auth.id)
+    .execute(&state.db)
+    .await?;
 
     Ok(Json(serde_json::json!({ "status": "password_updated" })))
 }
@@ -348,13 +350,12 @@ async fn upload_file(
     let bytes = file_bytes.ok_or_else(|| ApiError::validation("Missing 'file' multipart field"))?;
 
     if let Some(cid) = chat_id {
-        let member: Option<(Uuid,)> = sqlx::query_as(
-            "SELECT user_id FROM chat_members WHERE chat_id = $1 AND user_id = $2",
-        )
-        .bind(cid)
-        .bind(auth.id)
-        .fetch_optional(&state.db)
-        .await?;
+        let member: Option<(Uuid,)> =
+            sqlx::query_as("SELECT user_id FROM chat_members WHERE chat_id = $1 AND user_id = $2")
+                .bind(cid)
+                .bind(auth.id)
+                .fetch_optional(&state.db)
+                .await?;
         if member.is_none() {
             return Err(ApiError::forbidden("Not a member of the target chat"));
         }
@@ -419,13 +420,12 @@ async fn download_file(
     .ok_or_else(|| ApiError::not_found("File not found or expired"))?;
 
     if let Some(cid) = row.chat_id {
-        let member: Option<(Uuid,)> = sqlx::query_as(
-            "SELECT user_id FROM chat_members WHERE chat_id = $1 AND user_id = $2",
-        )
-        .bind(cid)
-        .bind(auth.id)
-        .fetch_optional(&state.db)
-        .await?;
+        let member: Option<(Uuid,)> =
+            sqlx::query_as("SELECT user_id FROM chat_members WHERE chat_id = $1 AND user_id = $2")
+                .bind(cid)
+                .bind(auth.id)
+                .fetch_optional(&state.db)
+                .await?;
         if member.is_none() && !auth.is_root {
             return Err(ApiError::forbidden("Not allowed to access this chat file"));
         }
@@ -434,7 +434,10 @@ async fn download_file(
     }
 
     let bytes = state.storage.get(&row.storage_key).await?;
-    let disp = format!("attachment; filename=\"{}\"", sanitize_filename(&row.filename));
+    let disp = format!(
+        "attachment; filename=\"{}\"",
+        sanitize_filename(&row.filename)
+    );
     Response::builder()
         .header(
             CONTENT_TYPE,
@@ -443,8 +446,7 @@ async fn download_file(
         )
         .header(
             CONTENT_DISPOSITION,
-            HeaderValue::from_str(&disp)
-                .unwrap_or_else(|_| HeaderValue::from_static("attachment")),
+            HeaderValue::from_str(&disp).unwrap_or_else(|_| HeaderValue::from_static("attachment")),
         )
         .body(Body::from(bytes))
         .map_err(|_| ApiError::internal("Failed to build file response"))
@@ -491,7 +493,7 @@ pub fn detect_image_mime(bytes: &[u8]) -> &'static str {
     }
 }
 
-fn sanitize_filename(name: &str) -> String {
+pub(super) fn sanitize_filename(name: &str) -> String {
     let cleaned: String = name
         .chars()
         .filter(|c| !matches!(c, '/' | '\\' | '"' | '\r' | '\n' | '\0'))

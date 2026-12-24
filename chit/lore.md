@@ -18,4 +18,5 @@
 - Require an explicit gender choice for new users. Return the value only to the account owner and use grammatical forms for the last-seen status in direct chats.
 - Keep manual unread separate from `last_read_at` and filter cleared direct-chat history and quotes per viewer so marking unread or deleting a direct chat never alters the peer's read receipts or history.
 - Suppress both message pushes and call ringing/pushes while a chat is muted.
+- Allow bot `priority: "critical"` messages to bypass chat mute only when the bot owner explicitly enables `allow_critical_push`; never retry outbound `action_click` webhooks (only retry transient `message` trigger failures).
 - Keep groups and bots private (`is_private = TRUE`) by default; allow joining private groups or opening private bots from a chat share card only after verifying the card was posted in an active non-cleared message in a chat the viewer belongs to. In owner-mode private groups only the owner may share the group; in communist groups any member may share, and privacy changes require a majority vote. Deleting a bot removes all direct chats with that bot.

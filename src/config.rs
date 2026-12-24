@@ -80,8 +80,8 @@ impl Config {
             .parse()
             .map_err(|e| format!("invalid ADMIN_BIND_ADDR: {e}"))?;
 
-        let database_url = env::var("DATABASE_URL")
-            .map_err(|_| "DATABASE_URL is required".to_string())?;
+        let database_url =
+            env::var("DATABASE_URL").map_err(|_| "DATABASE_URL is required".to_string())?;
         let redis_url = env::var("REDIS_URL").ok().filter(|s| !s.trim().is_empty());
 
         let jwt_secret = env::var("SEIKA_JWT_SECRET")

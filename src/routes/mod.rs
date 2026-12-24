@@ -1,8 +1,8 @@
-mod chat_actions;
 pub mod admin;
 pub mod auth;
 pub mod bots;
 pub mod calls;
+mod chat_actions;
 pub mod chats;
 pub mod health;
 pub mod users;
@@ -16,7 +16,10 @@ use tower_http::set_header::SetResponseHeaderLayer;
 use crate::state::AppState;
 
 pub fn build_public_router(state: AppState) -> Router {
-    let max_body = state.config.max_file_size_bytes().saturating_add(2 * 1024 * 1024);
+    let max_body = state
+        .config
+        .max_file_size_bytes()
+        .saturating_add(2 * 1024 * 1024);
     Router::new()
         .merge(health::routes())
         .merge(auth::routes())

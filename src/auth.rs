@@ -188,10 +188,7 @@ impl SecurityGuard {
 
     pub fn check_rate(&self, key: &str) -> ApiResult<()> {
         let now = Instant::now();
-        let mut entry = self
-            .requests
-            .entry(key.to_string())
-            .or_insert((now, 0));
+        let mut entry = self.requests.entry(key.to_string()).or_insert((now, 0));
         if now.duration_since(entry.0) >= Duration::from_secs(60) {
             entry.0 = now;
             entry.1 = 0;

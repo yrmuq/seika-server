@@ -83,10 +83,7 @@ async fn main() {
         config.login_lockout_seconds,
     ));
     let ws_hub = WsHub::new(config.redis_url.as_deref());
-    let push = PushDispatcher::new(
-        config.ntfy_url.clone(),
-        config.ntfy_token.clone(),
-    );
+    let push = PushDispatcher::new(config.ntfy_url.clone(), config.ntfy_token.clone());
     let webhooks = WebhookClient::new(config.webhook_allowed_private_hosts.clone());
 
     let state = AppState {

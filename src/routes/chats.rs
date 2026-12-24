@@ -408,12 +408,24 @@ struct CreateDirectRequest {
     peer_user_id: Uuid,
 }
 
-pub(super) async fn restore_chat(state:&AppState, user:Uuid, chat:Uuid) -> ApiResult<()> {
-    let changed = sqlx::query("UPDATE chat_members SET hidden=FALSE, manual_unread=FALSE
-        WHERE chat_id=$1 AND user_id=$2 AND (hidden OR manual_unread)")
-        .bind(chat).bind(user).execute(&state.db).await?;
-    if changed.rows_affected()>0 {
-        state.ws.broadcast_to(&[user],"chat.preferences",serde_json::json!({"action":"open","chat_ids":[chat]})).await;
+pub(super) async fn restore_chat(state: &AppState, user: Uuid, chat: Uuid) -> ApiResult<()> {
+    let changed = sqlx::query(
+        "UPDATE chat_members SET hidden=FALSE, manual_unread=FALSE
+        WHERE chat_id=$1 AND user_id=$2 AND (hidden OR manual_unread)",
+    )
+    .bind(chat)
+    .bind(user)
+    .execute(&state.db)
+    .await?;
+    if changed.rows_affected() > 0 {
+        state
+            .ws
+            .broadcast_to(
+                &[user],
+                "chat.preferences",
+                serde_json::json!({"action":"open","chat_ids":[chat]}),
+            )
+            .await;
     }
     Ok(())
 }
@@ -585,9 +597,7 @@ async fn create_group(
                 .await?;
         let allowed = match valid {
             Some((owner, is_priv)) if owner == auth.id || !is_priv => true,
-            Some(_) => {
-                super::bots::has_shared_access(&state.db, auth.id, "bot", bid, None).await?
-            }
+            Some(_) => super::bots::has_shared_access(&state.db, auth.id, "bot", bid, None).await?,
             None => false,
         };
         if allowed {
@@ -773,7 +783,11 @@ async fn update_group(
     let members = chat_member_ids(&state.db, chat_id).await?;
     state
         .ws
-        .broadcast_to(&members, "chat.updated", serde_json::json!({"chat_id":chat_id}))
+        .broadcast_to(
+            &members,
+            "chat.updated",
+            serde_json::json!({"chat_id":chat_id}),
+        )
         .await;
     Ok(Json(detail))
 }
@@ -1184,6 +1198,7 @@ struct MessageRow {
     content: String,
     attachments: serde_json::Value,
     buttons: serde_json::Value,
+    card: Option<serde_json::Value>,
     shares: serde_json::Value,
     created_at: chrono::DateTime<Utc>,
     updated_at: chrono::DateTime<Utc>,
@@ -1284,7 +1299,9 @@ async fn message_body(
                 let (owner_id, is_private) =
                     row.ok_or_else(|| ApiError::not_found("Shared bot not found"))?;
                 if is_private && owner_id != author {
-                    return Err(ApiError::forbidden("Only the owner can share a private bot"));
+                    return Err(ApiError::forbidden(
+                        "Only the owner can share a private bot",
+                    ));
                 }
             }
             "group" => {
@@ -1365,7 +1382,8 @@ async fn send_message(
         .to_owned();
     tx.commit().await?;
     let members = chat_member_ids(&state.db, chat_id).await?;
-    super::chat_actions::broadcast_message(&state, &members, "message.created", payload.clone()).await?;
+    super::chat_actions::broadcast_message(&state, &members, "message.created", payload.clone())
+        .await?;
 
     let push_targets: Vec<Uuid> = members.into_iter().filter(|uid| *uid != auth.id).collect();
     if !push_targets.is_empty() {
@@ -1423,7 +1441,8 @@ async fn edit_message(
     let msg = message_json(&mut tx, chat, id).await?;
     tx.commit().await?;
     let members = chat_member_ids(&state.db, chat).await?;
-    super::chat_actions::broadcast_message(&state, &members, "message.updated", msg.clone()).await?;
+    super::chat_actions::broadcast_message(&state, &members, "message.updated", msg.clone())
+        .await?;
     Ok(Json(msg))
 }
 

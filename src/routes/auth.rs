@@ -95,8 +95,10 @@ async fn register(
         .fetch_optional(&mut *tx)
         .await?;
         Some(
-            row.ok_or_else(|| ApiError::invite_required("Invite code is invalid, used, or expired"))?
-                .0,
+            row.ok_or_else(|| {
+                ApiError::invite_required("Invite code is invalid, used, or expired")
+            })?
+            .0,
         )
     } else {
         None
@@ -148,7 +150,14 @@ async fn register(
     )
     .await;
 
-    let challenge_token = mint_jwt(&state.config.jwt_secret, user_id, false, false, "challenge", 600)?;
+    let challenge_token = mint_jwt(
+        &state.config.jwt_secret,
+        user_id,
+        false,
+        false,
+        "challenge",
+        600,
+    )?;
     let totp_uri = build_totp_uri(&totp_secret, &username, &state.config.domain);
     let totp_qr_svg = render_totp_qr_svg(&totp_uri);
 

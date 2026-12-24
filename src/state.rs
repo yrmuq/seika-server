@@ -74,12 +74,11 @@ async fn extract_bearer_user(parts: &Parts, state: &AppState) -> Result<AuthUser
     let user_id = Uuid::parse_str(&claims.sub)
         .map_err(|_| ApiError::invalid_token("Malformed user subject"))?;
 
-    let row: Option<(bool, bool, bool)> = sqlx::query_as(
-        "SELECT is_root, is_disabled, totp_verified FROM users WHERE id = $1",
-    )
-    .bind(user_id)
-    .fetch_optional(&state.db)
-    .await?;
+    let row: Option<(bool, bool, bool)> =
+        sqlx::query_as("SELECT is_root, is_disabled, totp_verified FROM users WHERE id = $1")
+            .bind(user_id)
+            .fetch_optional(&state.db)
+            .await?;
 
     let (is_root, is_disabled, totp_verified) =
         row.ok_or_else(|| ApiError::invalid_token("Account no longer exists"))?;

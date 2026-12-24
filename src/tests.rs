@@ -38,9 +38,18 @@ fn totp_generation_and_window_verification() {
 
 #[test]
 fn registration_modes_parse_correctly() {
-    assert_eq!(RegistrationMode::parse("open").unwrap(), RegistrationMode::Open);
-    assert_eq!(RegistrationMode::parse("invite").unwrap(), RegistrationMode::Invite);
-    assert_eq!(RegistrationMode::parse("disabled").unwrap(), RegistrationMode::Disabled);
+    assert_eq!(
+        RegistrationMode::parse("open").unwrap(),
+        RegistrationMode::Open
+    );
+    assert_eq!(
+        RegistrationMode::parse("invite").unwrap(),
+        RegistrationMode::Invite
+    );
+    assert_eq!(
+        RegistrationMode::parse("disabled").unwrap(),
+        RegistrationMode::Disabled
+    );
     assert!(RegistrationMode::parse("unknown").is_err());
 }
 
@@ -61,22 +70,55 @@ fn communist_binary_vote_requires_strict_majority_of_all_members() {
 fn newcomer_vote_cooldown_rules() {
     let now = Utc::now();
     assert!(can_initiate_vote(true, now, now, 24));
-    assert!(!can_initiate_vote(false, now - Duration::hours(23), now, 24));
+    assert!(!can_initiate_vote(
+        false,
+        now - Duration::hours(23),
+        now,
+        24
+    ));
     assert!(can_initiate_vote(false, now - Duration::hours(24), now, 24));
 }
 
 #[test]
 fn webhook_ssrf_guard_and_private_allowlist() {
     let strict = WebhookClient::new(vec![]);
-    assert!(strict.validate_target_url("http://127.0.0.1:5678/webhook").is_err());
-    assert!(strict.validate_target_url("http://192.168.1.50:5678/webhook").is_err());
-    assert!(strict.validate_target_url("http://localhost:5678/webhook").is_err());
-    assert!(strict.validate_target_url("https://n8n.example.com/webhook/abc").is_ok());
+    assert!(
+        strict
+            .validate_target_url("http://127.0.0.1:5678/webhook")
+            .is_err()
+    );
+    assert!(
+        strict
+            .validate_target_url("http://192.168.1.50:5678/webhook")
+            .is_err()
+    );
+    assert!(
+        strict
+            .validate_target_url("http://localhost:5678/webhook")
+            .is_err()
+    );
+    assert!(
+        strict
+            .validate_target_url("https://n8n.example.com/webhook/abc")
+            .is_ok()
+    );
 
     let with_n8n = WebhookClient::new(vec!["n8n".to_string(), "192.168.1.*".to_string()]);
-    assert!(with_n8n.validate_target_url("http://n8n:5678/webhook/test").is_ok());
-    assert!(with_n8n.validate_target_url("http://192.168.1.50:5678/webhook").is_ok());
-    assert!(with_n8n.validate_target_url("http://10.0.0.5:5678/webhook").is_err());
+    assert!(
+        with_n8n
+            .validate_target_url("http://n8n:5678/webhook/test")
+            .is_ok()
+    );
+    assert!(
+        with_n8n
+            .validate_target_url("http://192.168.1.50:5678/webhook")
+            .is_ok()
+    );
+    assert!(
+        with_n8n
+            .validate_target_url("http://10.0.0.5:5678/webhook")
+            .is_err()
+    );
 
     assert!(is_private_ip("100.64.0.1".parse::<IpAddr>().unwrap()));
     assert!(!is_private_ip("1.1.1.1".parse::<IpAddr>().unwrap()));
@@ -94,7 +136,10 @@ fn one_bot_token_authenticates_and_verifies_both_webhook_events() {
     assert_eq!(hash, Sha256::digest(token.as_bytes()).to_vec());
     let (replacement, new_hash, _) = issue_bot_token();
     let timestamp = "1700000000";
-    for body in [r#"{"event":"message","content":"Привет"}"#, r#"{"event":"action_click"}"#] {
+    for body in [
+        r#"{"event":"message","content":"Привет"}"#,
+        r#"{"event":"action_click"}"#,
+    ] {
         let signature = sign_payload(&hash, timestamp, body);
         assert_eq!(signature, sign_payload(token.as_bytes(), timestamp, body));
         assert_ne!(signature, sign_payload(&new_hash, timestamp, body));
@@ -132,7 +177,14 @@ fn storage_encrypt_decrypt_roundtrip() {
 
 #[test]
 fn livekit_token_and_screen_presets() {
-    let token = mint_livekit_token("devkey", "devsecret0123456789abcdef01234567", "room-1", "u1", "Alice").unwrap();
+    let token = mint_livekit_token(
+        "devkey",
+        "devsecret0123456789abcdef01234567",
+        "room-1",
+        "u1",
+        "Alice",
+    )
+    .unwrap();
     assert_eq!(token.split('.').count(), 3);
     let presets = default_screen_presets();
     assert_eq!(presets.len(), 4);
@@ -144,8 +196,12 @@ fn livekit_token_and_screen_presets() {
 
 #[test]
 fn i18n_catalog_bom_and_placeholder_fallback() {
-    let en = Catalog::parse("\u{feff}; code = en\n; name = English\n1 = Hello {name} = Hello {name}\n2 = Save = Save\n");
-    let ru = Catalog::parse("; code = ru\n; name = Русский\n1 = Hello {name} = Привет {wrong}\n2 = Save = Сохранить\n");
+    let en = Catalog::parse(
+        "\u{feff}; code = en\n; name = English\n1 = Hello {name} = Hello {name}\n2 = Save = Save\n",
+    );
+    let ru = Catalog::parse(
+        "; code = ru\n; name = Русский\n1 = Hello {name} = Привет {wrong}\n2 = Save = Сохранить\n",
+    );
     // Mismatched placeholder must fall back to English
     assert_eq!(ru.resolve(&en, 1), "Hello {name}");
     assert_eq!(ru.resolve(&en, 2), "Сохранить");
