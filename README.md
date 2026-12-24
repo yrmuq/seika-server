@@ -24,7 +24,7 @@ Seika Server is a self-hosted Rust (`Axum`) backend, isolated web administration
 - **Built-in Security:** Mandatory RFC 6238 TOTP for every user and the `root` administrator, Argon2id password hashing, sliding-window rate limiting, login lockout, audit log, and an isolated admin listener bound locally by default.
 - **Three Registration Policies:** Switch `REGISTRATION_MODE` in `.env` between `open`, one-time admin `invite`, or `disabled` (admin-only creation).
 - **Direct Chats & Two Group Governance Modes:** Creator-managed (`owner`) groups with active-successor transfer or conversion on exit, and egalitarian (`communist`) groups where member/bot changes require >50% of all members and name/avatar changes run open-proposal plurality votes.
-- **Interactive Webhook Bots:** User-owned bots with custom names/avatars, [one token per bot for inbound API requests](docs/protocol.md#bot-tokens), Markdown messages with `[spoiler]` blocks, top-level `title`, optional images, attachments, and link buttons.
+- **Interactive Webhook Bots:** User-owned bots with custom names/avatars, [one token per bot for inbound API requests](docs/protocol.md#bot-tokens), Markdown messages with `[spoiler]` and `[box]`/`[/hide]` tags, top-level `title`, optional images, attachments, and link buttons.
 - **Flexible Storage & Push Transports:** Encrypted-at-rest local volume or S3-compatible backend (`STORAGE_BACKEND=local|s3`), configurable `MAX_FILE_SIZE_MB` and `FILE_TTL_DAYS`, and three push transports (`websocket`, `ntfy`, `firebase`).
 
 ---
@@ -78,7 +78,7 @@ The same endpoint also accepts `multipart/form-data` so files and poster images 
 | Field | Required | Type | Description |
 |---|---|---|---|
 | `title` | Yes | string | Message title (`1..256` characters). |
-| `body` | No | string | Message text (`0..16000` bytes). Clients render Markdown plus `[spoiler]...[/spoiler]` and `[spoiler="Title"]...[/spoiler]` blocks (raw HTML is disabled). |
+| `body` | No | string | Message text (`0..16000` bytes). Clients render Markdown plus `[spoiler]...[/spoiler]`, `[spoiler="Title"]...[/spoiler]`, `[box]...[/box]` (copyable raw field), and `[box]...[/hide]` (masked copyable raw field with reveal toggle); raw HTML is disabled. |
 | `chat` | No | UUID | Target chat ID. Omit to post to the owner's direct chat with the bot. |
 | `attachments` | No | UUID[] / files | Up to `16` attached files (UUIDs in JSON mode, or repeated `attachments`/`file` file parts in multipart mode). |
 | `image_url` | No | string | External `http://` or `https://` poster URL without credentials. Loaded directly by clients (respecting the user's external images setting) and passed through for push previews. |

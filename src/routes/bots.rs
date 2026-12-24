@@ -687,7 +687,81 @@ struct PendingUpload {
     bytes: Vec<u8>,
 }
 
-fn plain_push_preview(body: &str, title: &str) -> String {
+fn match_spoiler_open(src: &str, start: usize) -> Option<(Option<String>, usize)> {
+    let rest = src.get(start..)?;
+    if rest.len() < "[spoiler]".len() || !rest.as_bytes()[..8].eq_ignore_ascii_case(b"[spoiler") {
+        return None;
+    }
+    let after = &rest[8..];
+    if after.starts_with(']') {
+        return Some((None, start + 9));
+    }
+    if let Some(titled) = after.strip_prefix("=\"") {
+        let end = titled.find("\"]")?;
+        let raw_title = &titled[..end];
+        if raw_title.contains('\n') {
+            return None;
+        }
+        let clean = raw_title.trim();
+        let title = (!clean.is_empty()).then(|| clean.to_owned());
+        return Some((title, start + 8 + 2 + end + 2));
+    }
+    None
+}
+
+fn find_spoiler_close(src: &str, from: usize) -> Option<usize> {
+    let bytes = src.as_bytes();
+    let close = b"[/spoiler]";
+    let mut i = from;
+    let mut in_fence = false;
+    let mut in_inline = false;
+    while i < bytes.len() {
+        if !in_inline && bytes[i..].starts_with(b"```") {
+            in_fence = !in_fence;
+            i += 3;
+            continue;
+        }
+        if !in_fence && bytes[i] == b'`' {
+            in_inline = !in_inline;
+            i += 1;
+            continue;
+        }
+        if !in_fence
+            && !in_inline
+            && i + close.len() <= bytes.len()
+            && bytes[i..i + close.len()].eq_ignore_ascii_case(close)
+        {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_box_close(src: &str, from: usize) -> Option<(usize, usize, bool)> {
+    let bytes = src.as_bytes();
+    let close_box = b"[/box]";
+    let close_hide = b"[/hide]";
+    let mut i = from;
+    while i < bytes.len() {
+        if bytes[i] == b'[' {
+            if i + close_box.len() <= bytes.len()
+                && bytes[i..i + close_box.len()].eq_ignore_ascii_case(close_box)
+            {
+                return Some((i, i + close_box.len(), false));
+            }
+            if i + close_hide.len() <= bytes.len()
+                && bytes[i..i + close_hide.len()].eq_ignore_ascii_case(close_hide)
+            {
+                return Some((i, i + close_hide.len(), true));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+pub(super) fn plain_push_preview(body: &str, title: &str) -> String {
     let raw = if !body.trim().is_empty() {
         body
     } else if !title.trim().is_empty() {
@@ -695,8 +769,55 @@ fn plain_push_preview(body: &str, title: &str) -> String {
     } else {
         "Attachment"
     };
-    raw.replace(['*', '`', '_'], "")
-        .split_whitespace()
+    let bytes = raw.as_bytes();
+    let box_open = b"[box]";
+    let mut out = String::with_capacity(raw.len());
+    let mut last = 0;
+    let mut i = 0;
+    let mut in_fence = false;
+    let mut in_inline = false;
+    while i < bytes.len() {
+        if !in_inline && bytes[i..].starts_with(b"```") {
+            in_fence = !in_fence;
+            i += 3;
+            continue;
+        }
+        if !in_fence && bytes[i] == b'`' {
+            in_inline = !in_inline;
+            i += 1;
+            continue;
+        }
+        if !in_fence && !in_inline && bytes[i] == b'[' {
+            if i + box_open.len() <= bytes.len()
+                && bytes[i..i + box_open.len()].eq_ignore_ascii_case(box_open)
+                && let Some((close_at, next_i, hidden)) = find_box_close(raw, i + box_open.len())
+            {
+                out.push_str(&raw[last..i].replace(['*', '`', '_'], ""));
+                if hidden {
+                    out.push_str("Hidden");
+                } else {
+                    out.push_str(raw[i + box_open.len()..close_at].trim_matches(['\r', '\n']));
+                }
+                i = next_i;
+                last = i;
+                continue;
+            }
+            if let Some((label, body_start)) = match_spoiler_open(raw, i)
+                && let Some(close_at) = find_spoiler_close(raw, body_start)
+            {
+                out.push_str(&raw[last..i].replace(['*', '`', '_'], ""));
+                out.push_str(label.as_deref().unwrap_or("Spoiler"));
+                i = close_at + "[/spoiler]".len();
+                last = i;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if last < raw.len() {
+        out.push_str(&raw[last..].replace(['*', '`', '_'], ""));
+    }
+    out.split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
         .chars()
@@ -1265,7 +1386,27 @@ mod tests {
 
     #[test]
     fn plain_push_preview_strips_markdown_and_falls_back_to_title() {
-        assert_eq!(plain_push_preview("**Hello** `world`", "Title"), "Hello world");
+        assert_eq!(
+            plain_push_preview("**Hello** `world`", "Title"),
+            "Hello world"
+        );
         assert_eq!(plain_push_preview("", "Deploy OK"), "Deploy OK");
+        assert_eq!(
+            plain_push_preview("[box]192.168.1.10[/box]", ""),
+            "192.168.1.10"
+        );
+        assert_eq!(plain_push_preview("[box]sk-secret[/hide]", ""), "Hidden");
+        assert_eq!(
+            plain_push_preview("[spoiler]secret[/spoiler]", ""),
+            "Spoiler"
+        );
+        assert_eq!(
+            plain_push_preview("[spoiler=\"Лог\"]секрет[/spoiler]", ""),
+            "Лог"
+        );
+        assert_eq!(
+            plain_push_preview("Key: [box]pw[/hide] `[box]lit[/hide]`", ""),
+            "Key: Hidden [box]lit[/hide]"
+        );
     }
 }

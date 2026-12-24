@@ -1395,7 +1395,7 @@ async fn send_message(
     if !push_targets.is_empty() {
         let push = state.push.clone();
         let db = state.db.clone();
-        let preview: String = body.chars().take(120).collect();
+        let preview = super::bots::plain_push_preview(&body, "");
         let sender_title = sender_name.clone();
         tokio::spawn(async move {
             push.notify_users(
