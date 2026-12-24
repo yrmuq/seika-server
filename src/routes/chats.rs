@@ -107,7 +107,8 @@ pub async fn require_membership(db: &sqlx::PgPool, chat_id: Uuid, user_id: Uuid)
 #[derive(sqlx::FromRow)]
 struct LastMessageRow {
     call_history: Option<serde_json::Value>,
-    content: String,
+    title: Option<String>,
+    body: String,
     sender_bot_id: Option<Uuid>,
     created_at: chrono::DateTime<Utc>,
     has_attachments: bool,
@@ -150,7 +151,7 @@ async fn load_chat_detail(
     let viewer = members.iter().find(|m| Some(m.user_id) == viewer_id);
     let cleared_at = viewer.and_then(|m| m.cleared_at);
     let last_msg: Option<LastMessageRow> = sqlx::query_as(
-        "SELECT content, call_history, sender_bot_id, created_at,
+        "SELECT title, body, call_history, sender_bot_id, created_at,
                 (jsonb_array_length(attachments) > 0) AS has_attachments,
                 (jsonb_array_length(shares) > 0) AS has_shares
          FROM messages
@@ -184,9 +185,12 @@ async fn load_chat_detail(
 
     let is_bot_dm = chat.kind == "direct" && !bots.is_empty() && members.len() <= 1;
     let last_message_preview = last_msg.as_ref().map(|m| {
-        let trimmed = m.content.trim();
-        if !trimmed.is_empty() {
-            trimmed.chars().take(80).collect::<String>()
+        let title_trimmed = m.title.as_deref().map(str::trim).unwrap_or_default();
+        let body_trimmed = m.body.trim();
+        if !title_trimmed.is_empty() {
+            title_trimmed.chars().take(80).collect::<String>()
+        } else if !body_trimmed.is_empty() {
+            body_trimmed.chars().take(80).collect::<String>()
         } else if m.has_attachments {
             "[File]".to_string()
         } else if m.has_shares {
@@ -1187,7 +1191,7 @@ fn default_limit() -> i64 {
 #[derive(sqlx::FromRow, serde::Serialize)]
 struct MessageRow {
     edited_at: Option<chrono::DateTime<Utc>>,
-    reply_to: Option<Uuid>,
+    reply: Option<Uuid>,
     quote: Option<serde_json::Value>,
     call_history: Option<serde_json::Value>,
     id: Uuid,
@@ -1195,12 +1199,12 @@ struct MessageRow {
     sender_user_id: Option<Uuid>,
     sender_bot_id: Option<Uuid>,
     sender_name: Option<String>,
-    content: String,
+    title: Option<String>,
+    body: String,
     attachments: serde_json::Value,
+    image_url: Option<String>,
+    image_file: Option<Uuid>,
     buttons: serde_json::Value,
-    card: Option<serde_json::Value>,
-    metadata: serde_json::Value,
-    expires_at: Option<chrono::DateTime<Utc>>,
     shares: serde_json::Value,
     created_at: chrono::DateTime<Utc>,
     updated_at: chrono::DateTime<Utc>,
@@ -1235,35 +1239,35 @@ struct ShareRef {
 #[derive(Deserialize)]
 struct MessageBody {
     #[serde(default)]
-    content: String,
+    body: String,
     #[serde(default)]
-    attachment_ids: Vec<Uuid>,
+    attachments: Vec<Uuid>,
     #[serde(default)]
     shares: Vec<ShareRef>,
 }
 #[derive(Deserialize)]
 struct SendMessageRequest {
     #[serde(flatten)]
-    body: MessageBody,
-    reply_to: Option<Uuid>,
+    message: MessageBody,
+    reply: Option<Uuid>,
 }
 
 async fn message_body(
     db: &mut sqlx::PgConnection,
     chat: Uuid,
     author: Uuid,
-    body: MessageBody,
+    msg: MessageBody,
 ) -> ApiResult<(String, serde_json::Value, serde_json::Value)> {
-    let content = body.content.trim().to_owned();
-    if content.is_empty() && body.attachment_ids.is_empty() && body.shares.is_empty() {
+    let body = msg.body.trim().to_owned();
+    if body.is_empty() && msg.attachments.is_empty() && msg.shares.is_empty() {
         return Err(ApiError::validation(
             "Message must include text, an attachment or a shared card",
         ));
     }
-    if content.len() > 16_000 {
+    if body.len() > 16_000 {
         return Err(ApiError::validation("Message exceeds 16000 bytes"));
     }
-    if body.shares.len() > 10 {
+    if msg.shares.len() > 10 {
         return Err(ApiError::validation("Too many shared cards in one message"));
     }
     let rows: Vec<serde_json::Value> = sqlx::query_scalar(
@@ -1273,19 +1277,19 @@ async fn message_body(
          AND (expires_at IS NULL OR expires_at>NOW())
          ORDER BY array_position($1,id) FOR SHARE",
     )
-    .bind(&body.attachment_ids)
+    .bind(&msg.attachments)
     .bind(author)
     .bind(chat)
     .fetch_all(&mut *db)
     .await?;
-    if rows.len() != body.attachment_ids.len() {
+    if rows.len() != msg.attachments.len() {
         return Err(ApiError::validation(
             "Invalid, duplicate or expired attachment",
         ));
     }
-    let mut shares = Vec::with_capacity(body.shares.len());
-    let mut seen = Vec::with_capacity(body.shares.len());
-    for item in body.shares {
+    let mut shares = Vec::with_capacity(msg.shares.len());
+    let mut seen = Vec::with_capacity(msg.shares.len());
+    for item in msg.shares {
         let kind = item.kind.trim().to_ascii_lowercase();
         let key = (kind.clone(), item.id);
         if seen.contains(&key) {
@@ -1333,7 +1337,7 @@ async fn message_body(
         shares.push(serde_json::json!({"kind": kind, "id": item.id}));
     }
     Ok((
-        content,
+        body,
         serde_json::Value::Array(rows),
         serde_json::Value::Array(shares),
     ))
@@ -1363,15 +1367,15 @@ async fn send_message(
 ) -> ApiResult<Json<serde_json::Value>> {
     require_membership(&state.db, chat_id, auth.id).await?;
     let mut tx = state.db.begin().await?;
-    let (content, attachments, shares) = message_body(&mut tx, chat_id, auth.id, req.body).await?;
-    if let Some(target) = req.reply_to {
+    let (body, attachments, shares) = message_body(&mut tx, chat_id, auth.id, req.message).await?;
+    if let Some(target) = req.reply {
         sqlx::query("SELECT id FROM messages WHERE id=$1 AND chat_id=$2 AND call_history IS NULL AND created_at > COALESCE((SELECT cleared_at FROM chat_members WHERE chat_id=$2 AND user_id=$3),'-infinity') FOR KEY SHARE")
             .bind(target).bind(chat_id).bind(auth.id).fetch_optional(&mut *tx).await?
             .ok_or_else(||ApiError::not_found("Original message no longer available"))?;
     }
     let msg_id = Uuid::now_v7();
-    sqlx::query("INSERT INTO messages (id,chat_id,sender_user_id,content,attachments,shares,reply_to) VALUES ($1,$2,$3,$4,$5,$6,$7)")
-        .bind(msg_id).bind(chat_id).bind(auth.id).bind(&content).bind(attachments).bind(shares).bind(req.reply_to)
+    sqlx::query("INSERT INTO messages (id,chat_id,sender_user_id,body,attachments,shares,reply) VALUES ($1,$2,$3,$4,$5,$6,$7)")
+        .bind(msg_id).bind(chat_id).bind(auth.id).bind(&body).bind(attachments).bind(shares).bind(req.reply)
         .execute(&mut *tx).await?;
     sqlx::query("UPDATE chats SET updated_at=NOW() WHERE id=$1")
         .bind(chat_id)
@@ -1391,7 +1395,7 @@ async fn send_message(
     if !push_targets.is_empty() {
         let push = state.push.clone();
         let db = state.db.clone();
-        let preview: String = content.chars().take(120).collect();
+        let preview: String = body.chars().take(120).collect();
         let sender_title = sender_name.clone();
         tokio::spawn(async move {
             push.notify_users(
@@ -1406,16 +1410,6 @@ async fn send_message(
         });
     }
 
-    // Trigger outbound webhooks for bots in this group when mentioned
-    crate::routes::bots::dispatch_bot_message_triggers(
-        state.clone(),
-        chat_id,
-        msg_id,
-        auth.id,
-        &sender_name,
-        &content,
-    );
-
     Ok(Json(payload))
 }
 
@@ -1423,15 +1417,15 @@ async fn edit_message(
     State(state): State<AppState>,
     AuthenticatedUser(auth): AuthenticatedUser,
     Path((chat, id)): Path<(Uuid, Uuid)>,
-    Json(body): Json<MessageBody>,
+    Json(msg): Json<MessageBody>,
 ) -> ApiResult<Json<serde_json::Value>> {
     require_membership(&state.db, chat, auth.id).await?;
     let mut tx = state.db.begin().await?;
-    let (content, attachments, shares) = message_body(&mut tx, chat, auth.id, body).await?;
+    let (body, attachments, shares) = message_body(&mut tx, chat, auth.id, msg).await?;
     let previous = own_attachments(&mut tx, chat, id, auth.id).await?;
-    let changed=sqlx::query("UPDATE messages SET content=$1, attachments=$2, shares=$3, edited_at=clock_timestamp(),updated_at=clock_timestamp()
+    let changed=sqlx::query("UPDATE messages SET body=$1, attachments=$2, shares=$3, edited_at=clock_timestamp(),updated_at=clock_timestamp()
         WHERE id=$4 AND created_at > clock_timestamp()-interval '3 hours'")
-        .bind(content).bind(attachments).bind(shares).bind(id).execute(&mut *tx).await?;
+        .bind(body).bind(attachments).bind(shares).bind(id).execute(&mut *tx).await?;
     if changed.rows_affected() == 0 {
         return Err(ApiError::new(
             axum::http::StatusCode::FORBIDDEN,

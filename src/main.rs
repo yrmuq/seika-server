@@ -25,7 +25,6 @@ use crate::config::Config;
 use crate::push::PushDispatcher;
 use crate::state::AppState;
 use crate::storage::Storage;
-use crate::webhooks::WebhookClient;
 use crate::ws::WsHub;
 
 #[tokio::main]
@@ -84,7 +83,6 @@ async fn main() {
     ));
     let ws_hub = WsHub::new(config.redis_url.as_deref());
     let push = PushDispatcher::new(config.ntfy_url.clone(), config.ntfy_token.clone());
-    let webhooks = WebhookClient::new(config.webhook_allowed_private_hosts.clone());
 
     let state = AppState {
         config: config.clone(),
@@ -93,19 +91,16 @@ async fn main() {
         guard,
         ws: ws_hub,
         push,
-        webhooks,
     };
 
-    // Background worker: finalize expired communist votes + clean up expired files/messages + retry bot webhooks
+    // Background worker: finalize expired communist votes + clean up expired files
     let worker_state = state.clone();
     tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_secs(15));
+        let mut tick = tokio::time::interval(Duration::from_secs(30));
         loop {
             tick.tick().await;
             routes::votes::finalize_expired_votes(&worker_state).await;
             routes::calls::finalize_idle_solo_calls(&worker_state).await;
-            routes::bots::cleanup_expired_messages(&worker_state).await;
-            routes::bots::process_pending_deliveries(&worker_state).await;
             cleanup_expired_files(&worker_state).await;
         }
     });

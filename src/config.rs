@@ -60,7 +60,6 @@ pub struct Config {
     pub vote_min_membership_hours: i64,
     pub vote_duration_hours: i64,
     pub owner_transfer_active_days: i64,
-    pub webhook_allowed_private_hosts: Vec<String>,
     pub ntfy_url: Option<String>,
     pub ntfy_token: Option<String>,
     pub languages_dir: PathBuf,
@@ -144,13 +143,6 @@ impl Config {
         let vote_duration_hours: i64 = env_parse("VOTE_DURATION_HOURS", 24)?;
         let owner_transfer_active_days: i64 = env_parse("OWNER_TRANSFER_ACTIVE_DAYS", 2)?;
 
-        let webhook_allowed_private_hosts = env::var("WEBHOOK_ALLOWED_PRIVATE_HOSTS")
-            .unwrap_or_default()
-            .split(',')
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty())
-            .collect();
-
         let ntfy_url = env::var("NTFY_URL").ok().filter(|s| !s.trim().is_empty());
         let ntfy_token = env::var("NTFY_TOKEN").ok().filter(|s| !s.trim().is_empty());
         let languages_dir = PathBuf::from(env_or("LANGUAGES_DIR", "languages"));
@@ -179,7 +171,6 @@ impl Config {
             vote_min_membership_hours,
             vote_duration_hours,
             owner_transfer_active_days,
-            webhook_allowed_private_hosts,
             ntfy_url,
             ntfy_token,
             languages_dir,

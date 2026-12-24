@@ -1,5 +1,4 @@
 use chrono::{Duration, Utc};
-use std::net::IpAddr;
 use std::path::PathBuf;
 
 use crate::auth::{
@@ -11,7 +10,6 @@ use crate::i18n::{Catalog, load_safe_catalog_file};
 use crate::livekit::{default_screen_presets, mint_livekit_token};
 use crate::routes::votes::{BinaryVoteOutcome, can_initiate_vote, evaluate_binary_vote};
 use crate::storage::Storage;
-use crate::webhooks::{WebhookClient, is_private_ip, sign_payload};
 
 #[test]
 fn password_hashing_and_verification() {
@@ -80,52 +78,7 @@ fn newcomer_vote_cooldown_rules() {
 }
 
 #[test]
-fn webhook_ssrf_guard_and_private_allowlist() {
-    let strict = WebhookClient::new(vec![]);
-    assert!(
-        strict
-            .validate_target_url("http://127.0.0.1:5678/webhook")
-            .is_err()
-    );
-    assert!(
-        strict
-            .validate_target_url("http://192.168.1.50:5678/webhook")
-            .is_err()
-    );
-    assert!(
-        strict
-            .validate_target_url("http://localhost:5678/webhook")
-            .is_err()
-    );
-    assert!(
-        strict
-            .validate_target_url("https://n8n.example.com/webhook/abc")
-            .is_ok()
-    );
-
-    let with_n8n = WebhookClient::new(vec!["n8n".to_string(), "192.168.1.*".to_string()]);
-    assert!(
-        with_n8n
-            .validate_target_url("http://n8n:5678/webhook/test")
-            .is_ok()
-    );
-    assert!(
-        with_n8n
-            .validate_target_url("http://192.168.1.50:5678/webhook")
-            .is_ok()
-    );
-    assert!(
-        with_n8n
-            .validate_target_url("http://10.0.0.5:5678/webhook")
-            .is_err()
-    );
-
-    assert!(is_private_ip("100.64.0.1".parse::<IpAddr>().unwrap()));
-    assert!(!is_private_ip("1.1.1.1".parse::<IpAddr>().unwrap()));
-}
-
-#[test]
-fn one_bot_token_authenticates_and_verifies_both_webhook_events() {
+fn bot_token_format_and_hash() {
     use crate::routes::bots::issue_bot_token;
     use sha2::{Digest, Sha256};
 
@@ -135,29 +88,8 @@ fn one_bot_token_authenticates_and_verifies_both_webhook_events() {
     assert_eq!(prefix, token[..11]);
     assert_eq!(hash, Sha256::digest(token.as_bytes()).to_vec());
     let (replacement, new_hash, _) = issue_bot_token();
-    let timestamp = "1700000000";
-    for body in [
-        r#"{"event":"message","content":"Привет"}"#,
-        r#"{"event":"action_click"}"#,
-    ] {
-        let signature = sign_payload(&hash, timestamp, body);
-        assert_eq!(signature, sign_payload(token.as_bytes(), timestamp, body));
-        assert_ne!(signature, sign_payload(&new_hash, timestamp, body));
-        assert_eq!(
-            sign_payload(&new_hash, timestamp, body),
-            sign_payload(replacement.as_bytes(), timestamp, body)
-        );
-    }
-}
-
-#[test]
-fn webhook_hmac_signature_is_deterministic() {
-    let sig1 = sign_payload(b"secret", "1700000000", "{\"ok\":true}");
-    let sig2 = sign_payload(b"secret", "1700000000", "{\"ok\":true}");
-    let sig3 = sign_payload(b"other", "1700000000", "{\"ok\":true}");
-    assert_eq!(sig1, sig2);
-    assert_ne!(sig1, sig3);
-    assert_eq!(sig1.len(), 64);
+    assert_ne!(token, replacement);
+    assert_ne!(hash, new_hash);
 }
 
 #[test]

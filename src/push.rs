@@ -72,7 +72,7 @@ pub struct PushOptions<'a> {
     pub title: Option<&'a str>,
     pub body: Option<&'a str>,
     pub image_url: Option<&'a str>,
-    pub collapse_key: Option<&'a str>,
+    pub collapse: Option<&'a str>,
     pub bypass_mute: bool,
 }
 
@@ -211,16 +211,16 @@ impl PushDispatcher {
                 data["priority"] = json!(opts.priority);
             }
             if let Some(t) = opts.title {
-                data["push_title"] = json!(t);
+                data["title"] = json!(t);
             }
             if let Some(b) = opts.body {
-                data["push_body"] = json!(b);
+                data["body"] = json!(b);
             }
             if let Some(img) = opts.image_url {
-                data["push_image_url"] = json!(img);
+                data["image_url"] = json!(img);
             }
-            if let Some(k) = opts.collapse_key {
-                data["collapse_key"] = json!(k);
+            if let Some(k) = opts.collapse {
+                data["collapse"] = json!(k);
             }
             let priority = if !message || high { "high" } else { "normal" };
             let ttl = if message { "86400" } else { "30" };
@@ -250,7 +250,7 @@ impl PushDispatcher {
                     let Some(f)=&self.firebase else{return};
                     let Some(token)=f.access_token(&self.http).await else {tracing::warn!("[SEIKA-SRV-6003] FCM authorization failed");return};
                     let mut android = json!({"priority":priority,"ttl":format!("{ttl}s")});
-                    if let Some(k) = opts.collapse_key {
+                    if let Some(k) = opts.collapse {
                         android["collapse_key"] = json!(k);
                     }
                     self.http.post(format!("https://fcm.googleapis.com/v1/projects/{}/messages:send",f.project_id)).bearer_auth(token)

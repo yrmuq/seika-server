@@ -11,7 +11,6 @@ use crate::config::Config;
 use crate::errors::ApiError;
 use crate::push::PushDispatcher;
 use crate::storage::Storage;
-use crate::webhooks::WebhookClient;
 use crate::ws::WsHub;
 
 #[derive(Clone)]
@@ -22,7 +21,6 @@ pub struct AppState {
     pub guard: Arc<SecurityGuard>,
     pub ws: WsHub,
     pub push: PushDispatcher,
-    pub webhooks: WebhookClient,
 }
 
 pub struct AuthenticatedUser(pub AuthUser);

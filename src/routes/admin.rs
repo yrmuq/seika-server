@@ -497,8 +497,8 @@ async fn list_bots(
     State(state): State<AppState>,
     RootUser(_root): RootUser,
 ) -> ApiResult<Json<Vec<serde_json::Value>>> {
-    let rows: Vec<(Uuid, String, Uuid, Option<String>, chrono::DateTime<Utc>)> = sqlx::query_as(
-        "SELECT id, name, owner_id, outbound_webhook_url, created_at
+    let rows: Vec<(Uuid, String, Uuid, String, chrono::DateTime<Utc>)> = sqlx::query_as(
+        "SELECT id, name, owner_id, username, created_at
          FROM bots ORDER BY created_at DESC LIMIT 100",
     )
     .fetch_all(&state.db)
@@ -506,12 +506,12 @@ async fn list_bots(
 
     Ok(Json(
         rows.into_iter()
-            .map(|(id, name, owner_id, outbound, created_at)| {
+            .map(|(id, name, owner_id, username, created_at)| {
                 serde_json::json!({
                     "id": id,
                     "name": name,
                     "owner_id": owner_id,
-                    "outbound_webhook_url": outbound,
+                    "username": username,
                     "created_at": created_at,
                 })
             })

@@ -24,7 +24,7 @@ Seika Server is a self-hosted Rust (`Axum`) backend, isolated web administration
 - **Built-in Security:** Mandatory RFC 6238 TOTP for every user and the `root` administrator, Argon2id password hashing, sliding-window rate limiting, login lockout, audit log, and an isolated admin listener bound locally by default.
 - **Three Registration Policies:** Switch `REGISTRATION_MODE` in `.env` between `open`, one-time admin `invite`, or `disabled` (admin-only creation).
 - **Direct Chats & Two Group Governance Modes:** Creator-managed (`owner`) groups with active-successor transfer or conversion on exit, and egalitarian (`communist`) groups where member/bot changes require >50% of all members and name/avatar changes run open-proposal plurality votes.
-- **Interactive Webhook Bots:** User-owned bots with custom names/avatars, [one token per bot for API calls and webhook signatures](docs/protocol.md#bot-tokens), Markdown messages with interactive action buttons, and SSRF-protected outbound callbacks (with `WEBHOOK_ALLOWED_PRIVATE_HOSTS` for local `n8n`).
+- **Interactive Webhook Bots:** User-owned bots with custom names/avatars, [one token per bot for inbound API requests](docs/protocol.md#bot-tokens), Markdown messages with `[spoiler]` blocks, top-level `title`, optional images, attachments, and link buttons.
 - **Flexible Storage & Push Transports:** Encrypted-at-rest local volume or S3-compatible backend (`STORAGE_BACKEND=local|s3`), configurable `MAX_FILE_SIZE_MB` and `FILE_TTL_DAYS`, and three push transports (`websocket`, `ntfy`, `firebase`).
 
 ---
@@ -44,7 +44,6 @@ Seika Server is a self-hosted Rust (`Axum`) backend, isolated web administration
 | `VOTE_MIN_MEMBERSHIP_HOURS` | Newcomer wait time before initiating votes in communist groups. |
 | `VOTE_DURATION_HOURS` | Duration of communist group votes before plurality/expiry resolution. |
 | `OWNER_TRANSFER_ACTIVE_DAYS` | Recent activity window required to receive group ownership on creator exit. |
-| `WEBHOOK_ALLOWED_PRIVATE_HOSTS` | Comma-separated private hostnames or prefixes permitted for outbound bot webhooks (e.g. `n8n,192.168.1.*`). |
 | `APP_TAG` | Optional published GHCR version tag; leave unset to track stable releases. |
 
 </details>
@@ -58,13 +57,11 @@ Seika Server is a self-hosted Rust (`Axum`) backend, isolated web administration
 
 - Creating a bot (or rotating its credential via `POST /api/v1/bots/{id}/reroll-token` as the bot owner) returns one full `api_token` once, formatted as `token_<64 hex chars>` (70 characters total). Save the entire string including `token_` in a secret/credential store.
 - A blank `token_prefix` in the bot profile means no active token exists yet; issue/rotate a token before enabling any integration.
-- The **same single token** is used in both directions:
-  - **Sending to Seika:** `Authorization: Bearer <api_token>`
-  - **Verifying events from Seika:** HMAC-SHA256 key = full `<api_token>` (without `Bearer `)
-- Rotating the token immediately revokes both inbound posting and outbound signature verification for the old value.
-- Bots are private (`is_private = true`) by default. A bot always has a direct chat with its owner, and can post to any group chat (or another user's bot DM) only if it is already added to that `chat_id` (otherwise the server returns HTTP `403`).
+- Authenticate requests with `Authorization: Bearer <api_token>`.
+- Rotating the token immediately revokes the previous value.
+- Bots are private (`is_private = true`) by default. A bot always has a direct chat with its owner, and can post to any group chat (or another user's bot DM) only if it is already added to that `chat` (otherwise the server returns HTTP `403`).
 
-### 2. Sending & Editing Messages (n8n → Seika)
+### 2. Sending Messages (n8n → Seika)
 
 Send an HTTP `POST` request to the bot's inbound webhook endpoint (using either the bot's `username` or UUID):
 
@@ -74,170 +71,61 @@ Authorization: Bearer token_<64_hex_chars>
 Content-Type: application/json
 ```
 
-**Request JSON fields:**
+The same endpoint also accepts `multipart/form-data` so files and poster images can be uploaded in the same request without a separate upload call.
+
+**Request fields:**
 
 | Field | Required | Type | Description |
 |---|---|---|---|
-| `content` | Conditional | string | Message body (`0..16000` characters; required unless `attachment_ids` or `card` is provided). Clients render Markdown, `<details><summary>` collapsible blocks, and safe inert HTML. |
-| `chat_id` | No | UUID | Target chat ID. Omit to post to the owner's direct chat with the bot. Pass the incoming event's `chat_id` to reply in the same chat. |
-| `channel` | No | string | Optional chat topic/name alias (alias `topic`) used to resolve a target chat when `chat_id` is omitted. |
-| `attachment_ids` | No | UUID[] | File IDs (alias `attachments`, max `16`) previously uploaded via `POST /api/v1/webhooks/bot/<id>/files` for the same `chat_id`. |
-| `card` | No | object | Structured embed card: `{ title?, subtitle? (alias category), body?, severity?: "info" \| "success" \| "warning" \| "critical", color?: "#RRGGBB", image_url?, image_file_id? (alias file_id), fields?: [{ label, value }], footer? }`. |
-| `metadata` | No | object | Optional JSON object (alias `props`, up to `8 KB`) stored on the message and searchable via `GET /api/v1/webhooks/bot/<id>/messages`. |
-| `buttons` | No | array | Up to `16` interactive or link buttons attached below the message. |
-| `reply_to` | No | UUID | Existing message ID in the target chat to reply to. |
-| `external_id` | No | string | Optional bot-scoped idempotency key (up to `128` chars, unique per `(bot, chat_id, external_id)`). |
-| `on_conflict` | No | string | Behavior when `external_id` already exists: `"update"` (default, updates message in place) or `"ignore"` (returns existing message with `deduplicated: true`). |
-| `update_message_id` | No | UUID | Existing message ID previously sent by this bot in the same `chat_id` to update `content`, `buttons`, `card`, `metadata`, and `attachments` in place. |
-| `priority` | No | string | Push priority: `"silent"` (no push), `"normal"` (default), `"high"`, or `"critical"` (high-priority channel; bypasses chat mute only when the bot owner enables `allow_critical_push`). |
-| `push_title` / `push_body` / `push_image_url` | No | string | Optional plain-text push notification title/body overrides and image URL preview. |
-| `collapse_key` | No | string | Optional key (up to `64` chars) to collapse repeated notifications for the same topic. |
-| `ttl_seconds` / `expires_at` | No | int / ISO8601 | Optional expiry (`1..2592000` seconds or future timestamp); expired messages are automatically deleted and broadcast `message.deleted`. |
+| `title` | Yes | string | Message title (`1..256` characters). |
+| `body` | No | string | Message text (`0..16000` bytes). Clients render Markdown plus `[spoiler]...[/spoiler]` and `[spoiler="Title"]...[/spoiler]` blocks (raw HTML is disabled). |
+| `chat` | No | UUID | Target chat ID. Omit to post to the owner's direct chat with the bot. |
+| `attachments` | No | UUID[] / files | Up to `16` attached files (UUIDs in JSON mode, or repeated `attachments`/`file` file parts in multipart mode). |
+| `image_url` | No | string | External `http://` or `https://` poster URL without credentials. Loaded directly by clients (respecting the user's external images setting) and passed through for push previews. |
+| `image_file` | No | UUID / file | Poster image from a bot file (UUID in JSON mode, or `image_file` file part in multipart mode). Shown with priority over `image_url` when both are provided. |
+| `buttons` | No | array | Up to `16` link buttons below the message (JSON string in multipart mode). |
+| `reply` | No | UUID | Existing message ID in the target chat to reply to. |
+| `priority` | No | string | Push priority: `"silent"` (no push), `"normal"` (default), `"high"`, or `"critical"` (immediate high-priority notification; bypasses chat mute only when the bot owner enables `critical_push`). |
+| `collapse` | No | string | Optional key (up to `64` chars) to collapse repeated notifications for the same topic. |
 
 **Button object schema (`buttons[]`):**
 
 | Field | Required | Type | Description |
 |---|---|---|---|
-| `id` | Yes | string | Action identifier returned as `action_id` when clicked. |
-| `label` | Yes | string | Button text shown to users. |
-| `style` | No | string | `"secondary"` (default), `"primary"`, or `"danger"`. |
-| `url` | No | string | Optional `http://` or `https://` URL. Link buttons open directly in the user's browser without calling the bot webhook. |
-| `row` | No | integer | Optional row index (`0..255`) to group buttons side by side in the same row. |
-| `disabled` | No | boolean | Renders the button disabled and rejects clicks. |
-| `state` | No | string | Optional visual/lock state: `"done"` (rendered with `✓` and locked) or `"disabled"`. |
-| `input_prompt` / `input_placeholder` | No | string | Optional prompt/placeholder that opens a text-input modal before sending `action_click` with `"input"`. |
-| `payload` | No | any JSON | Arbitrary JSON echoed back on `action_click`. |
-| `confirm` | No | string | Optional confirmation prompt displayed before sending the click. |
+| `sign` | Yes | string | Button text shown to users (`1..64` characters). |
+| `url` | Yes | string | `http://` or `https://` URL without credentials opened directly in the user's browser. |
 
-**Additional bot webhook endpoints (same `Authorization: Bearer token_...`):**
-
-- `POST /api/v1/webhooks/bot/<username_or_uuid>/files` — Multipart upload (`file` + optional `chat_id`, defaulting to owner DM). Returns `{ "id", "chat_id", "filename", "content_type", "size_bytes", "url", "expires_at" }`.
-- `GET /api/v1/webhooks/bot/<username_or_uuid>/chats` — Lists all chats the bot belongs to (`id`, `kind`, `name`, `topic`, `is_owner_dm`).
-- `POST /api/v1/webhooks/bot/<username_or_uuid>/chats/<chat_id>/read` — Marks a bot chat read for the bot owner.
-- `GET /api/v1/webhooks/bot/<username_or_uuid>/messages` — Searches the bot's messages by `?external_id=...`, `?chat_id=...`, `?meta_key=...&meta_value=...`, `?limit=...`.
-- `POST /api/v1/webhooks/bot/<username_or_uuid>/messages/batch` — Sends up to `20` messages in one request (`{ "messages": [...] }`).
-- `DELETE /api/v1/webhooks/bot/<username_or_uuid>/messages/<message_id>` — Deletes a message previously sent by this bot.
-- `GET /api/v1/webhooks/bot/<username_or_uuid>/errors` — Returns the last 20 outbound webhook delivery errors for diagnostics.
-- `GET /api/v1/bots/image-proxy?url=<encoded_url>` — User-authenticated SSRF-safe cached proxy used by clients to load `card.image_url` and `push_image_url` without exposing client IPs.
-
-**Example — send a message with buttons:**
+**Example — send a JSON message with a link button:**
 
 ```json
 {
-  "chat_id": "01950000-0000-7000-8000-000000000001",
-  "content": "**Deployment ready**\nChoose an action below.",
+  "chat": "01950000-0000-7000-8000-000000000001",
+  "title": "Deployment finished",
+  "body": "Version **1.2.3** is live.\n[spoiler=\"Logs\"]All checks passed.[/spoiler]",
+  "priority": "high",
+  "collapse": "deploy-prod",
   "buttons": [
-    {
-      "id": "deploy_prod",
-      "label": "Deploy",
-      "style": "primary",
-      "payload": { "env": "prod", "release": "1.2.3" },
-      "confirm": "Deploy 1.2.3 to production?"
-    },
-    {
-      "id": "cancel",
-      "label": "Cancel",
-      "style": "danger"
-    }
+    { "sign": "Open release", "url": "https://example.org/releases/1.2.3" }
   ]
 }
 ```
 
-**Example — edit that message in place:**
+**Example — send with uploaded files (`multipart/form-data`):**
 
-```json
-{
-  "chat_id": "01950000-0000-7000-8000-000000000001",
-  "update_message_id": "01950000-0000-7000-8000-000000000099",
-  "content": "**Deployment finished**",
-  "buttons": []
-}
+```bash
+curl -X POST https://<SEIKA_DOMAIN>/api/v1/webhooks/bot/<username_or_uuid> \
+  -H "Authorization: Bearer token_<64_hex_chars>" \
+  -F "title=Backup report" \
+  -F "body=Archive attached." \
+  -F "image_file=@poster.png" \
+  -F "attachments=@backup.log"
 ```
 
-**Response (`200 OK`):** returns the created or updated message JSON including `"id"`, `"chat_id"`, `"sender_bot_id"`, `"sender_name"`, `"content"`, `"attachments"`, `"buttons"`, `"card"`, `"external_id"`, `"deduplicated"`, `"updated"`, and `"push_sent"`.
+**Response (`200 OK`):** returns `{ "id", "chat", "title", "body", "attachments", "image_url", "image_file", "buttons", "reply", "created_at", "push_sent" }`.
 
-### 3. Receiving Events (Seika → n8n)
+### 3. Quick n8n Setup
 
-Set `outbound_webhook_url` in the bot profile and enable the triggers you need:
-
-- `trigger_dm` — fires a `message` event whenever a user messages the bot in a direct chat.
-- `trigger_mentions` — fires a `message` event in group chats when a message contains `@<bot_name>` (case-insensitive match against the bot's display `name`).
-- `trigger_buttons` — fires an `action_click` event when a user clicks one of the bot's message buttons.
-
-**Delivery rules & SSRF allowlist:**
-
-- For local or private receivers (such as an internal `n8n` container or LAN IP), add the hostname or wildcard prefix to `WEBHOOK_ALLOWED_PRIVATE_HOSTS` in `deploy/.env` (e.g. `WEBHOOK_ALLOWED_PRIVATE_HOSTS=n8n,192.168.1.*`). Otherwise private/loopback/local targets are blocked.
-- Seika enforces a **10-second** request timeout and **does not follow HTTP redirects** (`3xx` responses fail delivery). Use the final direct webhook URL.
-
-**Headers sent by Seika:**
-
-| Header | Value |
-|---|---|
-| `Content-Type` | `application/json` |
-| `X-Seika-Event` | `"message"` or `"action_click"` |
-| `X-Seika-Timestamp` | Unix timestamp in seconds (ASCII string) |
-| `X-Seika-Signature` | `sha256=<lowercase hex HMAC-SHA256>` |
-
-**Signature verification:**
-
-Compute `HMAC-SHA256` with the full `api_token` (including `token_`, without `Bearer `) as the key over the exact UTF-8 string `"<X-Seika-Timestamp>.<raw_request_body>"`, prepend `sha256=`, verify timestamp freshness (e.g. within ±300 seconds), and compare against `X-Seika-Signature` in constant time. Never put the token inside the outbound webhook URL.
-
-**Payload — `message` event:**
-
-```json
-{
-  "event": "message",
-  "bot_id": "01950000-0000-7000-8000-000000000010",
-  "chat_id": "01950000-0000-7000-8000-000000000001",
-  "message_id": "01950000-0000-7000-8000-000000000042",
-  "sender_user_id": "01950000-0000-7000-8000-000000000005",
-  "sender_name": "Alice",
-  "content": "Status?",
-  "is_direct": true,
-  "timestamp": "2026-12-24T00:00:00Z"
-}
-```
-
-Any response body returned to a `message` event is ignored. To reply, call `POST /api/v1/webhooks/bot/<username_or_uuid>` with `"chat_id"` from the event.
-
-**Payload — `action_click` event:**
-
-```json
-{
-  "event": "action_click",
-  "bot_id": "01950000-0000-7000-8000-000000000010",
-  "chat_id": "01950000-0000-7000-8000-000000000001",
-  "message_id": "01950000-0000-7000-8000-000000000099",
-  "action_id": "deploy_prod",
-  "label": "Deploy",
-  "payload": { "env": "prod", "release": "1.2.3" },
-  "user": {
-    "id": "01950000-0000-7000-8000-000000000005",
-    "username": "alice",
-    "display_name": "Alice"
-  },
-  "timestamp": "2026-12-24T00:00:00Z"
-}
-```
-
-**Synchronous or async response to `action_click` (optional):**
-
-If the webhook responds with HTTP `200` (or `202 Accepted` for long-running n8n workflows that will update the card later via `external_id` / `update_message_id`) and an optional JSON body, Seika immediately applies any returned fields (`update_content`, `update_buttons`, `update_card`, `ephemeral_notice`). Outbound `message` triggers retry transient network/5xx errors up to 3 times; `action_click` is never retried to avoid duplicate side effects. Failures are recorded in `GET /api/v1/webhooks/bot/<username_or_uuid>/errors`.
-
-```json
-{
-  "update_content": "Deployed 1.2.3 by Alice",
-  "update_buttons": [],
-  "ephemeral_notice": "Deployment started"
-}
-```
-
-### 4. Quick n8n Setup
-
-1. **Incoming trigger (`Webhook` node):** set **HTTP Method** to `POST`. Enable **Raw Body** in options if verifying `X-Seika-Signature`. Use **Respond Immediately** for `message` flows, or **Using 'Respond to Webhook' Node** if returning `update_content` / `update_buttons` / `ephemeral_notice` on `action_click`.
-2. **Verify signature (`Code` node, recommended):** check `Math.abs(Date.now() / 1000 - Number(headers['x-seika-timestamp'])) <= 300` and verify `x-seika-signature` matches `sha256=` + `crypto.createHmac('sha256', BOT_TOKEN).update(timestamp + '.' + rawBody).digest('hex')` via `crypto.timingSafeEqual`.
-3. **Branch by event (`Switch` / `IF` node):** inspect `{{$json.headers['x-seika-event']}}` (or `{{$json.body.event}}`) for `"message"` vs `"action_click"`.
-4. **Reply (`HTTP Request` node):** `POST https://<SEIKA_DOMAIN>/api/v1/webhooks/bot/<bot_username>`, **Authentication** = Generic Credential → Header Auth (`Authorization: Bearer token_...`) or Bearer Auth with the full `token_...`, **Body Content Type** = JSON, setting `"chat_id": "{{ $json.body.chat_id }}"` and `"content"`.
+Add an **HTTP Request** node pointing to `POST https://<SEIKA_DOMAIN>/api/v1/webhooks/bot/<bot_username>` with **Header Auth** (`Authorization: Bearer token_...`). Use **JSON** for text/link messages or **Form-Data** (`multipart/form-data`) to attach files and poster images in one call, setting `title` and any optional fields above.
 
 </details>
 

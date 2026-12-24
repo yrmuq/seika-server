@@ -204,7 +204,7 @@ pub(super) async fn broadcast_message(
     let restricted: Vec<(Uuid, bool)> = sqlx::query_as(
         "SELECT cm.user_id, m.created_at <= cm.cleared_at
          FROM messages m JOIN chat_members cm ON cm.chat_id=m.chat_id
-         LEFT JOIN messages q ON q.id=m.reply_to AND q.chat_id=m.chat_id
+         LEFT JOIN messages q ON q.id=m.reply AND q.chat_id=m.chat_id
          WHERE m.id=$1 AND cm.cleared_at IS NOT NULL AND cm.user_id=ANY($2)
            AND (m.created_at <= cm.cleared_at OR q.created_at <= cm.cleared_at)",
     )
@@ -227,7 +227,7 @@ pub(super) async fn broadcast_message(
             .collect();
         if !redacted.is_empty() {
             payload["quote"] = Value::Null;
-            payload["reply_to"] = Value::Null;
+            payload["reply"] = Value::Null;
             state.ws.broadcast_to(&redacted, event, payload).await;
         }
     }
@@ -273,7 +273,7 @@ mod tests {
         }
         let old = Uuid::now_v7();
         sqlx::query(
-            "INSERT INTO messages(id, chat_id, sender_user_id, content) VALUES($1,$2,$3,'old')",
+            "INSERT INTO messages(id, chat_id, sender_user_id, body) VALUES($1,$2,$3,'old')",
         )
         .bind(old)
         .bind(chat)
@@ -301,7 +301,7 @@ mod tests {
         apply_locked(&mut tx, a, &[chat], &Action::Delete)
             .await
             .unwrap();
-        sqlx::query("INSERT INTO messages(id,chat_id,sender_user_id,content,reply_to,created_at) VALUES($1,$2,$3,'new',$4,clock_timestamp()+interval '1 second')")
+        sqlx::query("INSERT INTO messages(id,chat_id,sender_user_id,body,reply,created_at) VALUES($1,$2,$3,'new',$4,clock_timestamp()+interval '1 second')")
             .bind(Uuid::now_v7()).bind(chat).bind(b).bind(old).execute(&mut *tx).await.unwrap();
         use sqlx::Row;
         for (viewer, expected) in [(a, 1), (b, 2)] {

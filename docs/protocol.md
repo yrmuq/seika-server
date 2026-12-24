@@ -21,24 +21,20 @@ All identifiers are UUIDv7 strings. No domain names are persisted in database re
 - `GET /api/v1/chats/:id`, `PATCH /api/v1/chats/:id`, `POST /api/v1/chats/:id/avatar` — Inspect or (in `owner` mode) update group metadata.
 - `POST /api/v1/chats/:id/members`, `DELETE /api/v1/chats/:id/members/:user_id`, `POST /api/v1/chats/:id/bots`, `DELETE /api/v1/chats/:id/bots/:bot_id` — Direct membership management (only `owner` mode).
 - `POST /api/v1/chats/:id/leave` — Leave group. In `owner` mode, creator must pass `action: "transfer"` (`new_owner_id`), `action: "convert_communist"`, or `action: "delete"` (if sole member).
-- `GET /api/v1/chats/:id/messages`, `POST /api/v1/chats/:id/messages` — Paginated history and message sending (text, attachments, and validated `shares` group/bot cards).
+- `GET /api/v1/chats/:id/messages`, `POST /api/v1/chats/:id/messages` — Paginated history and message sending (`body`, `attachments`, `reply`, and validated `shares` group/bot cards).
 - `GET /api/v1/chats/:id/votes`, `POST /api/v1/chats/:id/votes`, `POST /api/v1/votes/:id/options`, `POST /api/v1/votes/:id/cast` — Communist group voting (`add_member`, `remove_member`, `add_bot`, `remove_bot`, `change_name`, `change_avatar`, `change_privacy`).
 - `POST /api/v1/chats/:id/call/start`, `POST /api/v1/chats/:id/call/join`, `POST /api/v1/chats/:id/call/leave`, `GET /api/v1/chats/:id/call` — Skype-style group/DM calls with LiveKit token minting and E2EE room key coordination.
 - `GET /api/v1/bots` (`?q=...&include_public=true`), `POST /api/v1/bots`, `PATCH /api/v1/bots/:id`, `DELETE /api/v1/bots/:id`, `POST /api/v1/bots/:id/avatar`, `POST /api/v1/bots/:id/open`, `POST /api/v1/bots/:id/reroll-token` — User-owned and public bot discovery (`is_private` defaults to `true`), DM opening (including via `from_message_id` share card), and full DM cleanup on bot delete.
-- `POST /api/v1/webhooks/bot/:username_or_uuid` — Inbound bot webhook (`Authorization: Bearer <token>`) supporting Markdown, structured `card` (`title`, `severity`, `fields`, `footer`), interactive or `url` `buttons` (`row`, `disabled`, `confirm`), `attachment_ids` (`attachments`), `reply_to`, `external_id` + `on_conflict` (`update` | `ignore`), `update_message_id`, and push controls (`priority`: `silent` | `normal` | `high` | `critical`, `push_title`, `push_body`, `collapse_key`).
-- `POST /api/v1/webhooks/bot/:username_or_uuid/files` — Multipart encrypted file upload authenticated with the bot Bearer token (`file` + optional `chat_id`).
-- `GET /api/v1/webhooks/bot/:username_or_uuid/chats`, `GET /api/v1/webhooks/bot/:username_or_uuid/errors`, `DELETE /api/v1/webhooks/bot/:username_or_uuid/messages/:message_id` — Bot chat discovery, recent outbound webhook error log, and self-message deletion.
-- `POST /api/v1/messages/:id/actions/:action_id` — Trigger interactive bot button -> signed HMAC-SHA256 outbound webhook (`X-Seika-Signature`, `X-Seika-Timestamp`, `X-Seika-Event: action_click`, supports `202 Accepted` and optional `update_content` / `update_buttons` / `update_card` / `ephemeral_notice`).
+- `POST /api/v1/webhooks/bot/:username_or_uuid` — Inbound bot webhook (`Authorization: Bearer <token>`) accepting JSON or `multipart/form-data` with required `title`, optional `body`, `chat`, `attachments` (UUID[] or file parts), `image_url`, `image_file` (UUID or file part), link `buttons` (`sign`, `url`), `reply`, `priority` (`silent` | `normal` | `high` | `critical`), and `collapse`. Returns `{ id, chat, title, body, attachments, image_url, image_file, buttons, reply, created_at, push_sent }`.
 - `PUT /api/v1/push/device` — Register client push preference (`websocket` | `ntfy` | `firebase`) and device token/topic.
 
 ## Bot tokens
 
-Creating a bot or calling `POST /api/v1/bots/:id/reroll-token` as its owner returns the full `api_token` once. Save the complete value including `token_` in a credential store. Rotation changes both directions at once.
+Creating a bot or calling `POST /api/v1/bots/:id/reroll-token` as its owner returns the full `api_token` once. Save the complete value including `token_` in a credential store.
 
-**Upgrade from the two-key format** — Migration 0009 revokes both previous credentials and preserves bots, chats and messages. Open each existing bot profile and issue a token before enabling the integration. A blank `token_prefix` means the bot cannot accept API requests or deliver callbacks yet.
+**Upgrade from the two-key format** — Migration 0009 revokes both previous credentials and preserves bots, chats and messages. Open each existing bot profile and issue a token before enabling the integration. A blank `token_prefix` means the bot cannot accept API requests yet.
 
-- **n8n to Seika** — Use HTTP Request with Bearer authentication. POST a JSON body such as `{"content":"Hello"}` to the bot's `webhook_path` on your Seika host. Omit `chat_id` for the owner's direct chat. To reply to an incoming message in its original chat, send the event's `chat_id`. The response contains the message `id`.
-- **Seika to n8n** — Set the bot's outbound URL to your receiver and enable the desired triggers. For both `message` and `action_click`, verify `X-Seika-Signature` as `sha256=` followed by the lowercase hex HMAC-SHA256 of the `X-Seika-Timestamp` header, a literal period and the original request body bytes. Use the full token as the key without the Bearer prefix. Check timestamp freshness and compare signatures in constant time before processing. Never forward the token to the webhook URL. Restrict verification to trusted services because the token also allows sending messages.
+- **n8n to Seika** — Use HTTP Request with Bearer authentication. POST JSON (or `multipart/form-data` when uploading files) such as `{"title":"Hello","body":"World"}` to the bot's `webhook_path` on your Seika host. Omit `chat` for the owner's direct chat. The response contains the message `id`.
 
 ## WebSocket (`/api/v1/ws?token=<access_token>`)
 

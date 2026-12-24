@@ -260,7 +260,7 @@ async function renderBots() {
     const tr = document.createElement("tr");
     for (const text of [
       b.name,
-      b.outbound_webhook_url || "—",
+      b.username || "—",
       new Date(b.created_at).toLocaleString(),
     ]) {
       const td = document.createElement("td");

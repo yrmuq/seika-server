@@ -25,8 +25,6 @@
 | `SEIKA-SRV-3002` | Storage backend read, write, encryption, or deletion failure. |
 | `SEIKA-SRV-4001` | Invalid or revoked bot webhook token. |
 | `SEIKA-SRV-4002` | Bot is not permitted to post in the target chat. |
-| `SEIKA-SRV-4003` | Outbound webhook target blocked by SSRF protection (`WEBHOOK_ALLOWED_PRIVATE_HOSTS`). |
-| `SEIKA-SRV-4004` | Outbound webhook delivery failed or returned an invalid response. |
 | `SEIKA-SRV-5001` | Call session error or LiveKit token generation failure. |
 | `SEIKA-SRV-5002` | Push notification dispatch failed for the configured transport. |
 | `SEIKA-SRV-5003` | Repeat ring requested within the ten-second cooldown for that call and recipient. |
@@ -36,3 +34,10 @@
 | `SEIKA-SRV-6004` | Push delivery failed or returned a non-success status. |
 | `SEIKA-SRV-9001` | Validation error in request payload or query parameters. |
 | `SEIKA-SRV-9002` | Internal database or unexpected server error. |
+
+## Deprecated
+
+| Code | Meaning / Cause |
+|---|---|
+| `SEIKA-SRV-4003` | Outbound webhook target blocked by SSRF protection (retired with outbound webhooks). |
+| `SEIKA-SRV-4004` | Outbound webhook delivery failed or returned an invalid response (retired with outbound webhooks). |
