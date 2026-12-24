@@ -1,6 +1,6 @@
 SELECT m.id, m.chat_id, m.sender_user_id, m.sender_bot_id,
        COALESCE(u.display_name, b.name, 'System') AS sender_name,
-       m.content, m.attachments, m.buttons, m.card,
+       m.content, m.attachments, m.buttons, m.card, m.metadata, m.expires_at,
        COALESCE((
            SELECT jsonb_agg(
                CASE WHEN s->>'kind' = 'group' THEN jsonb_build_object(
@@ -46,5 +46,6 @@ LEFT JOIN users qu ON qu.id = q.sender_user_id
 LEFT JOIN bots qb ON qb.id = q.sender_bot_id
 WHERE (viewer.cleared_at IS NULL OR m.created_at > viewer.cleared_at) AND m.chat_id = $1 AND ($2::uuid IS NULL OR m.id < $2)
   AND ($3::uuid IS NULL OR m.id = $3)
+  AND (m.expires_at IS NULL OR m.expires_at > NOW())
 ORDER BY m.id DESC
 LIMIT $4

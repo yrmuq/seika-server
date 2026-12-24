@@ -1199,6 +1199,8 @@ struct MessageRow {
     attachments: serde_json::Value,
     buttons: serde_json::Value,
     card: Option<serde_json::Value>,
+    metadata: serde_json::Value,
+    expires_at: Option<chrono::DateTime<Utc>>,
     shares: serde_json::Value,
     created_at: chrono::DateTime<Utc>,
     updated_at: chrono::DateTime<Utc>,

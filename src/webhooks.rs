@@ -29,6 +29,12 @@ pub struct BotButton {
     pub row: Option<u8>,
     #[serde(default)]
     pub disabled: bool,
+    #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default)]
+    pub input_prompt: Option<String>,
+    #[serde(default)]
+    pub input_placeholder: Option<String>,
 }
 
 fn default_button_style() -> String {
@@ -41,12 +47,22 @@ pub struct BotCardField {
     pub value: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BotCard {
     #[serde(default)]
     pub title: Option<String>,
+    #[serde(default, alias = "category")]
+    pub subtitle: Option<String>,
+    #[serde(default)]
+    pub body: Option<String>,
     #[serde(default)]
     pub severity: Option<String>,
+    #[serde(default)]
+    pub color: Option<String>,
+    #[serde(default)]
+    pub image_url: Option<String>,
+    #[serde(default, alias = "file_id")]
+    pub image_file_id: Option<uuid::Uuid>,
     #[serde(default)]
     pub fields: Vec<BotCardField>,
     #[serde(default)]
@@ -81,6 +97,27 @@ pub fn validate_buttons(buttons: &[BotButton]) -> ApiResult<()> {
                 ));
             }
         }
+        if let Some(st) = &btn.state
+            && !matches!(st.as_str(), "done" | "disabled")
+        {
+            return Err(ApiError::validation(
+                "Button state must be done or disabled",
+            ));
+        }
+        if let Some(prompt) = &btn.input_prompt
+            && prompt.chars().count() > 256
+        {
+            return Err(ApiError::validation(
+                "Button input_prompt exceeds 256 characters",
+            ));
+        }
+        if let Some(ph) = &btn.input_placeholder
+            && ph.chars().count() > 128
+        {
+            return Err(ApiError::validation(
+                "Button input_placeholder exceeds 128 characters",
+            ));
+        }
     }
     Ok(())
 }
@@ -91,12 +128,48 @@ pub fn validate_card(card: &BotCard) -> ApiResult<()> {
     {
         return Err(ApiError::validation("card.title exceeds 256 characters"));
     }
+    if let Some(sub) = &card.subtitle
+        && sub.chars().count() > 128
+    {
+        return Err(ApiError::validation("card.subtitle exceeds 128 characters"));
+    }
+    if let Some(body) = &card.body
+        && body.chars().count() > 8000
+    {
+        return Err(ApiError::validation("card.body exceeds 8000 characters"));
+    }
     if let Some(sev) = &card.severity
         && !matches!(sev.as_str(), "info" | "success" | "warning" | "critical")
     {
         return Err(ApiError::validation(
             "card.severity must be info, success, warning or critical",
         ));
+    }
+    if let Some(hex) = &card.color {
+        let h = hex.trim();
+        let ok =
+            h.len() == 7 && h.starts_with('#') && h[1..].bytes().all(|b| b.is_ascii_hexdigit());
+        if !ok {
+            return Err(ApiError::validation("card.color must be #RRGGBB hex"));
+        }
+    }
+    if let Some(raw_url) = &card.image_url {
+        if raw_url.len() > 2048 {
+            return Err(ApiError::validation(
+                "card.image_url exceeds 2048 characters",
+            ));
+        }
+        let parsed = Url::parse(raw_url.trim())
+            .map_err(|_| ApiError::validation("Invalid card.image_url"))?;
+        if !matches!(parsed.scheme(), "http" | "https")
+            || parsed.host_str().is_none()
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+        {
+            return Err(ApiError::validation(
+                "card.image_url must be an http or https URL without credentials",
+            ));
+        }
     }
     if card.fields.len() > 16 {
         return Err(ApiError::validation("card.fields allows at most 16 items"));
@@ -185,6 +258,64 @@ impl WebhookClient {
         }
 
         Ok(parsed)
+    }
+
+    pub async fn fetch_proxied_image(&self, raw_url: &str) -> ApiResult<(String, Vec<u8>)> {
+        let mut current = self.validate_target_url(raw_url)?;
+        for _ in 0..4 {
+            self.validate_resolved_ips(&current).await?;
+            let resp = self
+                .http
+                .get(current.clone())
+                .header("User-Agent", "Seika-ImageProxy/1.0")
+                .send()
+                .await
+                .map_err(|e| ApiError::webhook_failed(format!("Image fetch failed: {e}")))?;
+            if resp.status().is_redirection() {
+                let loc = resp
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .ok_or_else(|| ApiError::webhook_failed("Redirect missing Location"))?;
+                let next = current
+                    .join(loc)
+                    .map_err(|_| ApiError::validation("Invalid redirect URL"))?;
+                current = self.validate_target_url(next.as_str())?;
+                continue;
+            }
+            if !resp.status().is_success() {
+                return Err(ApiError::webhook_failed(format!(
+                    "Image host returned HTTP {}",
+                    resp.status()
+                )));
+            }
+            let ct = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("application/octet-stream")
+                .split(';')
+                .next()
+                .unwrap_or("application/octet-stream")
+                .trim()
+                .to_ascii_lowercase();
+            if !ct.starts_with("image/") || ct == "image/svg+xml" {
+                return Err(ApiError::validation(
+                    "Proxied URL must return a raster image",
+                ));
+            }
+            let bytes = resp
+                .bytes()
+                .await
+                .map_err(|e| ApiError::webhook_failed(format!("Image read failed: {e}")))?;
+            if bytes.is_empty() || bytes.len() > 5 * 1024 * 1024 {
+                return Err(ApiError::file_rejected(
+                    "Proxied image must be between 1 byte and 5 MB",
+                ));
+            }
+            return Ok((ct, bytes.to_vec()));
+        }
+        Err(ApiError::webhook_failed("Too many image redirects"))
     }
 
     pub async fn validate_resolved_ips(&self, parsed: &Url) -> ApiResult<()> {
@@ -341,6 +472,9 @@ mod tests {
             url: Some("https://example.org/release".into()),
             row: Some(0),
             disabled: false,
+            state: None,
+            input_prompt: Some("Add comment".into()),
+            input_placeholder: Some("Reason...".into()),
         };
         assert!(validate_buttons(&[ok]).is_ok());
 
@@ -353,12 +487,20 @@ mod tests {
             url: Some("javascript:alert(1)".into()),
             row: None,
             disabled: false,
+            state: None,
+            input_prompt: None,
+            input_placeholder: None,
         };
         assert!(validate_buttons(&[bad]).is_err());
 
         let card = BotCard {
             title: Some("Alert".into()),
+            subtitle: Some("panic".into()),
+            body: Some("Server **down**".into()),
             severity: Some("critical".into()),
+            color: Some("#C82909".into()),
+            image_url: Some("https://example.org/poster.jpg".into()),
+            image_file_id: None,
             fields: vec![BotCardField {
                 label: "Host".into(),
                 value: "vps-1".into(),
@@ -368,11 +510,15 @@ mod tests {
         assert!(validate_card(&card).is_ok());
 
         let bad_card = BotCard {
-            title: None,
             severity: Some("unknown".into()),
-            fields: vec![],
-            footer: None,
+            ..Default::default()
         };
         assert!(validate_card(&bad_card).is_err());
+
+        let bad_color = BotCard {
+            color: Some("red".into()),
+            ..Default::default()
+        };
+        assert!(validate_card(&bad_color).is_err());
     }
 }

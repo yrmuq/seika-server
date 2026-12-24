@@ -71,6 +71,7 @@ pub struct PushOptions<'a> {
     pub priority: &'a str,
     pub title: Option<&'a str>,
     pub body: Option<&'a str>,
+    pub image_url: Option<&'a str>,
     pub collapse_key: Option<&'a str>,
     pub bypass_mute: bool,
 }
@@ -215,6 +216,9 @@ impl PushDispatcher {
             if let Some(b) = opts.body {
                 data["push_body"] = json!(b);
             }
+            if let Some(img) = opts.image_url {
+                data["push_image_url"] = json!(img);
+            }
             if let Some(k) = opts.collapse_key {
                 data["collapse_key"] = json!(k);
             }
@@ -235,6 +239,9 @@ impl PushDispatcher {
                     };
                     let mut r=self.http.post(format!("{}/{}",base.trim_end_matches('/'),device.endpoint))
                         .header("Title",title).header("Priority",ntfy_prio).header("Tags",event).body(format!("{body} (chat:{chat})"));
+                    if let Some(img) = opts.image_url {
+                        r = r.header("Attach", img);
+                    }
                     if let Some(t)=&self.ntfy_token {r=r.bearer_auth(t)}
                     r
                 }

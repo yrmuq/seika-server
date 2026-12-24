@@ -80,16 +80,19 @@ Content-Type: application/json
 |---|---|---|---|
 | `content` | Conditional | string | Message body (`0..16000` characters; required unless `attachment_ids` or `card` is provided). Clients render Markdown, `<details><summary>` collapsible blocks, and safe inert HTML. |
 | `chat_id` | No | UUID | Target chat ID. Omit to post to the owner's direct chat with the bot. Pass the incoming event's `chat_id` to reply in the same chat. |
+| `channel` | No | string | Optional chat topic/name alias (alias `topic`) used to resolve a target chat when `chat_id` is omitted. |
 | `attachment_ids` | No | UUID[] | File IDs (alias `attachments`, max `16`) previously uploaded via `POST /api/v1/webhooks/bot/<id>/files` for the same `chat_id`. |
-| `card` | No | object | Structured embed card: `{ title?, severity?: "info" \| "success" \| "warning" \| "critical", fields?: [{ label, value }], footer? }`. |
+| `card` | No | object | Structured embed card: `{ title?, subtitle? (alias category), body?, severity?: "info" \| "success" \| "warning" \| "critical", color?: "#RRGGBB", image_url?, image_file_id? (alias file_id), fields?: [{ label, value }], footer? }`. |
+| `metadata` | No | object | Optional JSON object (alias `props`, up to `8 KB`) stored on the message and searchable via `GET /api/v1/webhooks/bot/<id>/messages`. |
 | `buttons` | No | array | Up to `16` interactive or link buttons attached below the message. |
 | `reply_to` | No | UUID | Existing message ID in the target chat to reply to. |
 | `external_id` | No | string | Optional bot-scoped idempotency key (up to `128` chars, unique per `(bot, chat_id, external_id)`). |
 | `on_conflict` | No | string | Behavior when `external_id` already exists: `"update"` (default, updates message in place) or `"ignore"` (returns existing message with `deduplicated: true`). |
-| `update_message_id` | No | UUID | Existing message ID previously sent by this bot in the same `chat_id` to update `content`, `buttons`, `card`, and `attachments` in place. |
+| `update_message_id` | No | UUID | Existing message ID previously sent by this bot in the same `chat_id` to update `content`, `buttons`, `card`, `metadata`, and `attachments` in place. |
 | `priority` | No | string | Push priority: `"silent"` (no push), `"normal"` (default), `"high"`, or `"critical"` (high-priority channel; bypasses chat mute only when the bot owner enables `allow_critical_push`). |
-| `push_title` / `push_body` | No | string | Optional plain-text push notification title/body overrides. |
+| `push_title` / `push_body` / `push_image_url` | No | string | Optional plain-text push notification title/body overrides and image URL preview. |
 | `collapse_key` | No | string | Optional key (up to `64` chars) to collapse repeated notifications for the same topic. |
+| `ttl_seconds` / `expires_at` | No | int / ISO8601 | Optional expiry (`1..2592000` seconds or future timestamp); expired messages are automatically deleted and broadcast `message.deleted`. |
 
 **Button object schema (`buttons[]`):**
 
@@ -101,15 +104,21 @@ Content-Type: application/json
 | `url` | No | string | Optional `http://` or `https://` URL. Link buttons open directly in the user's browser without calling the bot webhook. |
 | `row` | No | integer | Optional row index (`0..255`) to group buttons side by side in the same row. |
 | `disabled` | No | boolean | Renders the button disabled and rejects clicks. |
+| `state` | No | string | Optional visual/lock state: `"done"` (rendered with `✓` and locked) or `"disabled"`. |
+| `input_prompt` / `input_placeholder` | No | string | Optional prompt/placeholder that opens a text-input modal before sending `action_click` with `"input"`. |
 | `payload` | No | any JSON | Arbitrary JSON echoed back on `action_click`. |
 | `confirm` | No | string | Optional confirmation prompt displayed before sending the click. |
 
 **Additional bot webhook endpoints (same `Authorization: Bearer token_...`):**
 
 - `POST /api/v1/webhooks/bot/<username_or_uuid>/files` — Multipart upload (`file` + optional `chat_id`, defaulting to owner DM). Returns `{ "id", "chat_id", "filename", "content_type", "size_bytes", "url", "expires_at" }`.
-- `GET /api/v1/webhooks/bot/<username_or_uuid>/chats` — Lists all chats the bot belongs to (`id`, `kind`, `name`, `is_owner_dm`).
+- `GET /api/v1/webhooks/bot/<username_or_uuid>/chats` — Lists all chats the bot belongs to (`id`, `kind`, `name`, `topic`, `is_owner_dm`).
+- `POST /api/v1/webhooks/bot/<username_or_uuid>/chats/<chat_id>/read` — Marks a bot chat read for the bot owner.
+- `GET /api/v1/webhooks/bot/<username_or_uuid>/messages` — Searches the bot's messages by `?external_id=...`, `?chat_id=...`, `?meta_key=...&meta_value=...`, `?limit=...`.
+- `POST /api/v1/webhooks/bot/<username_or_uuid>/messages/batch` — Sends up to `20` messages in one request (`{ "messages": [...] }`).
 - `DELETE /api/v1/webhooks/bot/<username_or_uuid>/messages/<message_id>` — Deletes a message previously sent by this bot.
 - `GET /api/v1/webhooks/bot/<username_or_uuid>/errors` — Returns the last 20 outbound webhook delivery errors for diagnostics.
+- `GET /api/v1/bots/image-proxy?url=<encoded_url>` — User-authenticated SSRF-safe cached proxy used by clients to load `card.image_url` and `push_image_url` without exposing client IPs.
 
 **Example — send a message with buttons:**
 

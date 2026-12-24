@@ -96,14 +96,16 @@ async fn main() {
         webhooks,
     };
 
-    // Background worker: finalize expired communist votes + clean up expired files
+    // Background worker: finalize expired communist votes + clean up expired files/messages + retry bot webhooks
     let worker_state = state.clone();
     tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_secs(30));
+        let mut tick = tokio::time::interval(Duration::from_secs(15));
         loop {
             tick.tick().await;
             routes::votes::finalize_expired_votes(&worker_state).await;
             routes::calls::finalize_idle_solo_calls(&worker_state).await;
+            routes::bots::cleanup_expired_messages(&worker_state).await;
+            routes::bots::process_pending_deliveries(&worker_state).await;
             cleanup_expired_files(&worker_state).await;
         }
     });

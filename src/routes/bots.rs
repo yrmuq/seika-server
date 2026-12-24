@@ -44,10 +44,23 @@ pub fn routes() -> Router<AppState> {
         )
         .route("/api/v1/bots/{id}/open", post(open_bot_chat))
         .route("/api/v1/bots/{id}/reroll-token", post(reroll_token))
+        .route("/api/v1/bots/image-proxy", get(bot_image_proxy))
         .route("/api/v1/webhooks/bot/{id}", post(inbound_bot_webhook))
         .route("/api/v1/webhooks/bot/{id}/files", post(bot_upload_file))
         .route("/api/v1/webhooks/bot/{id}/chats", get(bot_list_chats))
+        .route(
+            "/api/v1/webhooks/bot/{id}/chats/{chat_id}/read",
+            post(bot_mark_chat_read),
+        )
         .route("/api/v1/webhooks/bot/{id}/errors", get(bot_list_errors))
+        .route(
+            "/api/v1/webhooks/bot/{id}/messages",
+            get(bot_search_messages),
+        )
+        .route(
+            "/api/v1/webhooks/bot/{id}/messages/batch",
+            post(bot_batch_messages),
+        )
         .route(
             "/api/v1/webhooks/bot/{id}/messages/{message_id}",
             delete(bot_delete_message),
@@ -703,28 +716,108 @@ async fn authenticate_bot(
     })
 }
 
+#[derive(Deserialize)]
+struct ImageProxyQuery {
+    url: String,
+}
+
+type ImageCacheEntry = (String, Vec<u8>, std::time::Instant);
+
+fn image_proxy_cache()
+-> &'static tokio::sync::RwLock<std::collections::HashMap<String, ImageCacheEntry>> {
+    static CACHE: std::sync::OnceLock<
+        tokio::sync::RwLock<std::collections::HashMap<String, ImageCacheEntry>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| tokio::sync::RwLock::new(std::collections::HashMap::new()))
+}
+
+async fn bot_image_proxy(
+    State(state): State<AppState>,
+    AuthenticatedUser(_auth): AuthenticatedUser,
+    Query(query): Query<ImageProxyQuery>,
+) -> ApiResult<Response<Body>> {
+    let raw = query.url.trim();
+    if raw.is_empty() || raw.len() > 2048 {
+        return Err(ApiError::validation("Invalid image URL"));
+    }
+    let ttl = std::time::Duration::from_secs(900);
+    {
+        let cache = image_proxy_cache().read().await;
+        if let Some((ct, bytes, ts)) = cache.get(raw)
+            && ts.elapsed() < ttl
+        {
+            return Response::builder()
+                .header(CONTENT_TYPE, ct.as_str())
+                .header("Cache-Control", "private, max-age=900")
+                .header("X-Content-Type-Options", "nosniff")
+                .body(Body::from(bytes.clone()))
+                .map_err(|_| ApiError::internal("Failed to build image response"));
+        }
+    }
+    let (ct, bytes) = state.webhooks.fetch_proxied_image(raw).await?;
+    {
+        let mut cache = image_proxy_cache().write().await;
+        cache.retain(|_, (_, _, ts)| ts.elapsed() < ttl);
+        if cache.len() >= 48
+            && let Some(oldest) = cache
+                .iter()
+                .min_by_key(|(_, (_, _, ts))| *ts)
+                .map(|(k, _)| k.clone())
+        {
+            cache.remove(&oldest);
+        }
+        cache.insert(
+            raw.to_string(),
+            (ct.clone(), bytes.clone(), std::time::Instant::now()),
+        );
+    }
+    Response::builder()
+        .header(CONTENT_TYPE, ct.as_str())
+        .header("Cache-Control", "private, max-age=900")
+        .header("X-Content-Type-Options", "nosniff")
+        .body(Body::from(bytes))
+        .map_err(|_| ApiError::internal("Failed to build image response"))
+}
+
 async fn resolve_bot_chat(
     state: &AppState,
     bot: &AuthBot,
     chat_id: Option<Uuid>,
+    channel: Option<&str>,
 ) -> ApiResult<Uuid> {
-    match chat_id {
-        Some(cid) => {
-            let allowed: Option<(Uuid,)> =
-                sqlx::query_as("SELECT bot_id FROM chat_bots WHERE chat_id = $1 AND bot_id = $2")
-                    .bind(cid)
-                    .bind(bot.id)
-                    .fetch_optional(&state.db)
-                    .await?;
-            if allowed.is_none() {
-                return Err(ApiError::bot_forbidden(
-                    "Bot has not been added to the target chat",
-                ));
-            }
-            Ok(cid)
+    if let Some(cid) = chat_id {
+        let allowed: Option<(Uuid,)> =
+            sqlx::query_as("SELECT bot_id FROM chat_bots WHERE chat_id = $1 AND bot_id = $2")
+                .bind(cid)
+                .bind(bot.id)
+                .fetch_optional(&state.db)
+                .await?;
+        if allowed.is_none() {
+            return Err(ApiError::bot_forbidden(
+                "Bot has not been added to the target chat",
+            ));
         }
-        None => ensure_user_bot_dm(&state.db, bot.id, bot.owner_id, &bot.name).await,
+        return Ok(cid);
     }
+    if let Some(alias) = channel.map(str::trim).filter(|s| !s.is_empty()) {
+        let found: Option<(Uuid,)> = sqlx::query_as(
+            "SELECT c.id
+             FROM chat_bots cb
+             JOIN chats c ON c.id = cb.chat_id
+             WHERE cb.bot_id = $1
+               AND (LOWER(COALESCE(c.topic, '')) = LOWER($2) OR LOWER(COALESCE(c.name, '')) = LOWER($2))
+             ORDER BY c.updated_at DESC
+             LIMIT 1",
+        )
+        .bind(bot.id)
+        .bind(alias)
+        .fetch_optional(&state.db)
+        .await?;
+        return found
+            .map(|(id,)| id)
+            .ok_or_else(|| ApiError::not_found("No bot chat matches the requested channel/topic"));
+    }
+    ensure_user_bot_dm(&state.db, bot.id, bot.owner_id, &bot.name).await
 }
 
 async fn record_bot_error(db: &sqlx::PgPool, bot_id: Uuid, event: &str, err: &ApiError) {
@@ -814,7 +907,7 @@ async fn bot_upload_file(
     }
 
     let bytes = file_bytes.ok_or_else(|| ApiError::validation("Missing 'file' multipart field"))?;
-    let target_chat_id = resolve_bot_chat(&state, &bot, chat_id).await?;
+    let target_chat_id = resolve_bot_chat(&state, &bot, chat_id, None).await?;
 
     let file_id = Uuid::now_v7();
     let storage_key = format!("files/{file_id}");
@@ -859,8 +952,8 @@ async fn bot_list_chats(
 ) -> ApiResult<Json<Vec<serde_json::Value>>> {
     let bot = authenticate_bot(&state, &bot_ref, &headers).await?;
     let owner_dm = ensure_user_bot_dm(&state.db, bot.id, bot.owner_id, &bot.name).await?;
-    let rows: Vec<(Uuid, String, Option<String>)> = sqlx::query_as(
-        "SELECT c.id, c.kind, c.name
+    let rows: Vec<(Uuid, String, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT c.id, c.kind, c.name, c.topic
          FROM chat_bots cb
          JOIN chats c ON c.id = cb.chat_id
          WHERE cb.bot_id = $1
@@ -872,16 +965,103 @@ async fn bot_list_chats(
 
     Ok(Json(
         rows.into_iter()
-            .map(|(id, kind, name)| {
+            .map(|(id, kind, name, topic)| {
                 serde_json::json!({
                     "id": id,
                     "kind": kind,
                     "name": name,
+                    "topic": topic,
                     "is_owner_dm": id == owner_dm,
                 })
             })
             .collect(),
     ))
+}
+
+async fn bot_mark_chat_read(
+    State(state): State<AppState>,
+    Path((bot_ref, chat_id)): Path<(String, Uuid)>,
+    headers: HeaderMap,
+) -> ApiResult<Json<serde_json::Value>> {
+    let bot = authenticate_bot(&state, &bot_ref, &headers).await?;
+    let target_chat_id = resolve_bot_chat(&state, &bot, Some(chat_id), None).await?;
+    sqlx::query(
+        "UPDATE chat_members SET last_read_at = NOW(), manual_unread = FALSE
+         WHERE chat_id = $1 AND user_id = $2",
+    )
+    .bind(target_chat_id)
+    .bind(bot.owner_id)
+    .execute(&state.db)
+    .await?;
+    let _ = super::chat_actions::broadcast_message(
+        &state,
+        &[bot.owner_id],
+        "chat.read",
+        serde_json::json!({
+            "chat_id": target_chat_id,
+            "user_id": bot.owner_id,
+            "last_read_at": Utc::now(),
+        }),
+    )
+    .await;
+    Ok(Json(serde_json::json!({
+        "status": "ok",
+        "chat_id": target_chat_id,
+    })))
+}
+
+#[derive(Deserialize)]
+struct BotMessageSearchQuery {
+    chat_id: Option<Uuid>,
+    external_id: Option<String>,
+    meta_key: Option<String>,
+    meta_value: Option<String>,
+    limit: Option<i64>,
+}
+
+#[derive(sqlx::FromRow, serde::Serialize)]
+struct BotMessageSearchRow {
+    id: Uuid,
+    chat_id: Uuid,
+    content: String,
+    attachments: serde_json::Value,
+    buttons: serde_json::Value,
+    card: Option<serde_json::Value>,
+    metadata: serde_json::Value,
+    external_id: Option<String>,
+    expires_at: Option<chrono::DateTime<Utc>>,
+    created_at: chrono::DateTime<Utc>,
+    updated_at: chrono::DateTime<Utc>,
+}
+
+async fn bot_search_messages(
+    State(state): State<AppState>,
+    Path(bot_ref): Path<String>,
+    headers: HeaderMap,
+    Query(query): Query<BotMessageSearchQuery>,
+) -> ApiResult<Json<Vec<BotMessageSearchRow>>> {
+    let bot = authenticate_bot(&state, &bot_ref, &headers).await?;
+    let limit = query.limit.unwrap_or(20).clamp(1, 100);
+    let rows: Vec<BotMessageSearchRow> = sqlx::query_as(
+        "SELECT id, chat_id, content, attachments, buttons, card, metadata, external_id, expires_at, created_at, updated_at
+         FROM messages
+         WHERE sender_bot_id = $1
+           AND ($2::uuid IS NULL OR chat_id = $2)
+           AND ($3::text IS NULL OR external_id = $3)
+           AND ($4::text IS NULL OR ($5::text IS NULL AND metadata ? $4) OR metadata->>$4 = $5)
+           AND (expires_at IS NULL OR expires_at > NOW())
+         ORDER BY created_at DESC
+         LIMIT $6",
+    )
+    .bind(bot.id)
+    .bind(query.chat_id)
+    .bind(query.external_id.as_deref().filter(|s| !s.is_empty()))
+    .bind(query.meta_key.as_deref().filter(|s| !s.is_empty()))
+    .bind(query.meta_value.as_deref())
+    .bind(limit)
+    .fetch_all(&state.db)
+    .await?;
+    Ok(Json(rows))
 }
 
 async fn bot_list_errors(
@@ -925,6 +1105,8 @@ async fn bot_delete_message(
 #[derive(Deserialize)]
 struct InboundWebhookRequest {
     chat_id: Option<Uuid>,
+    #[serde(default, alias = "topic")]
+    channel: Option<String>,
     #[serde(default)]
     content: String,
     #[serde(default)]
@@ -933,6 +1115,8 @@ struct InboundWebhookRequest {
     attachment_ids: Vec<Uuid>,
     #[serde(default)]
     card: Option<BotCard>,
+    #[serde(default, alias = "props")]
+    metadata: Option<serde_json::Value>,
     #[serde(default)]
     reply_to: Option<Uuid>,
     #[serde(default)]
@@ -948,7 +1132,55 @@ struct InboundWebhookRequest {
     #[serde(default)]
     push_body: Option<String>,
     #[serde(default)]
+    push_image_url: Option<String>,
+    #[serde(default)]
     collapse_key: Option<String>,
+    #[serde(default)]
+    ttl_seconds: Option<i64>,
+    #[serde(default)]
+    expires_at: Option<chrono::DateTime<Utc>>,
+}
+
+#[derive(Deserialize)]
+struct BatchWebhookRequest {
+    messages: Vec<InboundWebhookRequest>,
+}
+
+fn validate_metadata(meta: Option<serde_json::Value>) -> ApiResult<serde_json::Value> {
+    let Some(val) = meta else {
+        return Ok(serde_json::json!({}));
+    };
+    if !val.is_object() {
+        return Err(ApiError::validation("metadata must be a JSON object"));
+    }
+    let encoded = serde_json::to_string(&val)
+        .map_err(|_| ApiError::validation("Invalid metadata payload"))?;
+    if encoded.len() > 8192 {
+        return Err(ApiError::validation("metadata exceeds 8192 bytes"));
+    }
+    Ok(val)
+}
+
+fn validate_push_image_url(raw: Option<&str>) -> ApiResult<Option<String>> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if s.len() > 2048 {
+        return Err(ApiError::validation(
+            "push_image_url exceeds 2048 characters",
+        ));
+    }
+    let parsed = url::Url::parse(s).map_err(|_| ApiError::validation("Invalid push_image_url"))?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err(ApiError::validation(
+            "push_image_url must be an http or https URL without credentials",
+        ));
+    }
+    Ok(Some(s.to_string()))
 }
 
 fn plain_push_preview(content: &str, card: Option<&BotCard>) -> String {
@@ -974,6 +1206,8 @@ struct ExistingBotMessage {
     attachments: serde_json::Value,
     buttons: serde_json::Value,
     card: Option<serde_json::Value>,
+    metadata: serde_json::Value,
+    expires_at: Option<chrono::DateTime<Utc>>,
     created_at: chrono::DateTime<Utc>,
     updated_at: chrono::DateTime<Utc>,
 }
@@ -1018,7 +1252,33 @@ async fn inbound_bot_webhook(
     Json(req): Json<InboundWebhookRequest>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let bot = authenticate_bot(&state, &bot_ref, &headers).await?;
+    Ok(Json(send_inbound_message(&state, &bot, req).await?))
+}
 
+async fn bot_batch_messages(
+    State(state): State<AppState>,
+    Path(bot_ref): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<BatchWebhookRequest>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let bot = authenticate_bot(&state, &bot_ref, &headers).await?;
+    if req.messages.is_empty() || req.messages.len() > 20 {
+        return Err(ApiError::validation(
+            "Batch must contain between 1 and 20 messages",
+        ));
+    }
+    let mut results = Vec::with_capacity(req.messages.len());
+    for item in req.messages {
+        results.push(send_inbound_message(&state, &bot, item).await?);
+    }
+    Ok(Json(serde_json::json!({ "results": results })))
+}
+
+async fn send_inbound_message(
+    state: &AppState,
+    bot: &AuthBot,
+    req: InboundWebhookRequest,
+) -> ApiResult<serde_json::Value> {
     let content = req.content.trim().to_string();
     if content.len() > 16_000 {
         return Err(ApiError::validation(
@@ -1034,6 +1294,27 @@ async fn inbound_bot_webhook(
     if let Some(card) = &req.card {
         validate_card(card)?;
     }
+    let has_metadata = req.metadata.is_some();
+    let metadata_json = validate_metadata(req.metadata)?;
+    let push_image_url = validate_push_image_url(req.push_image_url.as_deref())?;
+
+    let final_expires_at = match (req.ttl_seconds, req.expires_at) {
+        (Some(ttl), _) => {
+            if !(1..=2_592_000).contains(&ttl) {
+                return Err(ApiError::validation(
+                    "ttl_seconds must be between 1 and 2592000",
+                ));
+            }
+            Some(Utc::now() + Duration::seconds(ttl))
+        }
+        (None, Some(exp)) => {
+            if exp <= Utc::now() {
+                return Err(ApiError::validation("expires_at must be in the future"));
+            }
+            Some(exp)
+        }
+        (None, None) => None,
+    };
 
     let priority = req
         .priority
@@ -1069,7 +1350,7 @@ async fn inbound_bot_webhook(
         return Err(ApiError::validation("external_id exceeds 128 characters"));
     }
 
-    let target_chat_id = resolve_bot_chat(&state, &bot, req.chat_id).await?;
+    let target_chat_id = resolve_bot_chat(state, bot, req.chat_id, req.channel.as_deref()).await?;
     let buttons_json = serde_json::to_value(&req.buttons)
         .map_err(|_| ApiError::validation("Invalid buttons payload"))?;
     let card_json = req
@@ -1087,7 +1368,7 @@ async fn inbound_bot_webhook(
         && let Some(ext) = &external_id
     {
         let existing: Option<ExistingBotMessage> = sqlx::query_as(
-            "SELECT id, content, attachments, buttons, card, created_at, updated_at
+            "SELECT id, content, attachments, buttons, card, metadata, expires_at, created_at, updated_at
              FROM messages
              WHERE sender_bot_id = $1 AND chat_id = $2 AND external_id = $3",
         )
@@ -1099,7 +1380,7 @@ async fn inbound_bot_webhook(
 
         if let Some(ex) = existing {
             if on_conflict == "ignore" {
-                return Ok(Json(serde_json::json!({
+                return Ok(serde_json::json!({
                     "id": ex.id,
                     "chat_id": target_chat_id,
                     "sender_user_id": null,
@@ -1109,40 +1390,52 @@ async fn inbound_bot_webhook(
                     "attachments": ex.attachments,
                     "buttons": ex.buttons,
                     "card": ex.card,
+                    "metadata": ex.metadata,
+                    "expires_at": ex.expires_at,
                     "external_id": ext,
                     "created_at": ex.created_at,
                     "updated_at": ex.updated_at,
                     "deduplicated": true,
                     "updated": false,
                     "push_sent": false,
-                })));
+                }));
             }
             edit_target = Some(ex.id);
         }
     }
 
     if let Some(edit_id) = edit_target {
-        let updated_row: Option<(serde_json::Value, chrono::DateTime<Utc>)> = sqlx::query_as(
+        let updated_row: Option<(
+            serde_json::Value,
+            serde_json::Value,
+            Option<chrono::DateTime<Utc>>,
+            chrono::DateTime<Utc>,
+        )> = sqlx::query_as(
             "UPDATE messages
              SET content = $1,
                  buttons = $2,
                  card = $3,
                  attachments = CASE WHEN $4 THEN $5 ELSE attachments END,
+                 metadata = CASE WHEN $6 THEN $7 ELSE metadata END,
+                 expires_at = COALESCE($8, expires_at),
                  updated_at = NOW()
-             WHERE id = $6 AND chat_id = $7 AND sender_bot_id = $8
-             RETURNING attachments, created_at",
+             WHERE id = $9 AND chat_id = $10 AND sender_bot_id = $11
+             RETURNING attachments, metadata, expires_at, created_at",
         )
         .bind(&content)
         .bind(&buttons_json)
         .bind(&card_json)
         .bind(!req.attachment_ids.is_empty())
         .bind(&attachments_json)
+        .bind(has_metadata)
+        .bind(&metadata_json)
+        .bind(final_expires_at)
         .bind(edit_id)
         .bind(target_chat_id)
         .bind(bot.id)
         .fetch_optional(&state.db)
         .await?;
-        let (final_attachments, created_at) =
+        let (final_attachments, final_meta, final_exp, created_at) =
             updated_row.ok_or_else(|| ApiError::not_found("Target bot message not found"))?;
         let now = Utc::now();
         let payload = serde_json::json!({
@@ -1155,23 +1448,20 @@ async fn inbound_bot_webhook(
             "attachments": final_attachments,
             "buttons": buttons_json,
             "card": card_json,
+            "metadata": final_meta,
+            "expires_at": final_exp,
             "external_id": external_id,
             "created_at": created_at,
             "updated_at": now,
         });
         let members = chat_member_ids(&state.db, target_chat_id).await?;
-        super::chat_actions::broadcast_message(
-            &state,
-            &members,
-            "message.updated",
-            payload.clone(),
-        )
-        .await?;
+        super::chat_actions::broadcast_message(state, &members, "message.updated", payload.clone())
+            .await?;
         let mut resp = payload;
         resp["deduplicated"] = serde_json::json!(false);
         resp["updated"] = serde_json::json!(true);
         resp["push_sent"] = serde_json::json!(false);
-        return Ok(Json(resp));
+        return Ok(resp);
     }
 
     let mut quote_json: Option<serde_json::Value> = None;
@@ -1220,8 +1510,8 @@ async fn inbound_bot_webhook(
 
     let msg_id = Uuid::now_v7();
     sqlx::query(
-        "INSERT INTO messages (id, chat_id, sender_bot_id, content, attachments, buttons, card, reply_to, external_id)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+        "INSERT INTO messages (id, chat_id, sender_bot_id, content, attachments, buttons, card, metadata, expires_at, reply_to, external_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
     )
     .bind(msg_id)
     .bind(target_chat_id)
@@ -1230,6 +1520,8 @@ async fn inbound_bot_webhook(
     .bind(&attachments_json)
     .bind(&buttons_json)
     .bind(&card_json)
+    .bind(&metadata_json)
+    .bind(final_expires_at)
     .bind(req.reply_to)
     .bind(&external_id)
     .execute(&state.db)
@@ -1251,6 +1543,8 @@ async fn inbound_bot_webhook(
         "attachments": attachments_json,
         "buttons": buttons_json,
         "card": card_json,
+        "metadata": metadata_json,
+        "expires_at": final_expires_at,
         "reply_to": req.reply_to,
         "quote": quote_json,
         "external_id": external_id,
@@ -1259,7 +1553,7 @@ async fn inbound_bot_webhook(
     });
 
     let members = chat_member_ids(&state.db, target_chat_id).await?;
-    super::chat_actions::broadcast_message(&state, &members, "message.created", payload.clone())
+    super::chat_actions::broadcast_message(state, &members, "message.created", payload.clone())
         .await?;
 
     let push_sent = priority != "silent" && !members.is_empty();
@@ -1315,6 +1609,7 @@ async fn inbound_bot_webhook(
                     priority: &priority_owned,
                     title: custom_title.as_deref(),
                     body: custom_body.as_deref(),
+                    image_url: push_image_url.as_deref(),
                     collapse_key: collapse_key.as_deref(),
                     bypass_mute,
                 },
@@ -1327,13 +1622,20 @@ async fn inbound_bot_webhook(
     resp["deduplicated"] = serde_json::json!(false);
     resp["updated"] = serde_json::json!(false);
     resp["push_sent"] = serde_json::json!(push_sent);
-    Ok(Json(resp))
+    Ok(resp)
+}
+
+#[derive(Deserialize, Default)]
+struct ActionClickRequest {
+    #[serde(default)]
+    input: Option<String>,
 }
 
 async fn trigger_button_action(
     State(state): State<AppState>,
     AuthenticatedUser(auth): AuthenticatedUser,
     Path((message_id, action_id)): Path<(Uuid, String)>,
+    body: Option<Json<ActionClickRequest>>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let row: Option<(Uuid, Option<Uuid>, serde_json::Value)> =
         sqlx::query_as("SELECT chat_id, sender_bot_id, buttons FROM messages WHERE id = $1")
@@ -1351,13 +1653,22 @@ async fn trigger_button_action(
         .into_iter()
         .find(|b| b.id == action_id)
         .ok_or_else(|| ApiError::not_found("Button action not found on message"))?;
-    if button.disabled {
+    if button.disabled || matches!(button.state.as_deref(), Some("disabled") | Some("done")) {
         return Err(ApiError::validation("This button is disabled"));
     }
     if button.url.is_some() {
         return Err(ApiError::validation(
             "Link buttons open directly in the client",
         ));
+    }
+    let user_input = body
+        .and_then(|Json(b)| b.input)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if let Some(inp) = &user_input
+        && inp.chars().count() > 2000
+    {
+        return Err(ApiError::validation("Button input exceeds 2000 characters"));
     }
 
     let bot_row: Option<(String, Option<String>, Option<Vec<u8>>, bool)> = sqlx::query_as(
@@ -1393,6 +1704,7 @@ async fn trigger_button_action(
         "action_id": button.id,
         "label": button.label,
         "payload": button.payload,
+        "input": user_input,
         "user": {
             "id": auth.id,
             "username": username,
@@ -1481,6 +1793,7 @@ async fn trigger_button_action(
 
     Ok(Json(serde_json::json!({
         "status": if accepted { "accepted" } else { "dispatched" },
+        "accepted": accepted,
         "ephemeral_notice": ephemeral_notice,
     })))
 }
@@ -1552,10 +1865,116 @@ pub fn dispatch_bot_message_triggers(
                 .await
             {
                 record_bot_error(&state.db, bot.id, "message", &e).await;
-                tracing::warn!(bot_id = %bot.id, error = %e.message, "outbound bot message trigger failed");
+                let _ = sqlx::query(
+                    "INSERT INTO bot_webhook_deliveries (id, bot_id, event, url, payload, attempts, max_attempts, next_attempt_at, last_error)
+                     VALUES ($1, $2, 'message', $3, $4, 1, 5, NOW() + INTERVAL '15 seconds', $5)",
+                )
+                .bind(Uuid::now_v7())
+                .bind(bot.id)
+                .bind(&url)
+                .bind(&payload)
+                .bind(&e.message)
+                .execute(&state.db)
+                .await;
+                tracing::warn!(bot_id = %bot.id, error = %e.message, "outbound bot message trigger queued for retry");
             }
         }
     });
+}
+
+#[derive(sqlx::FromRow)]
+struct PendingDeliveryRow {
+    id: Uuid,
+    bot_id: Uuid,
+    event: String,
+    url: String,
+    payload: serde_json::Value,
+    attempts: i32,
+    max_attempts: i32,
+    api_token_hash: Vec<u8>,
+}
+
+pub async fn process_pending_deliveries(state: &AppState) {
+    let rows: Vec<PendingDeliveryRow> = match sqlx::query_as(
+        "SELECT d.id, d.bot_id, d.event, d.url, d.payload, d.attempts, d.max_attempts, b.api_token_hash
+         FROM bot_webhook_deliveries d
+         JOIN bots b ON b.id = d.bot_id
+         WHERE d.next_attempt_at <= NOW() AND b.api_token_hash IS NOT NULL
+         ORDER BY d.next_attempt_at ASC
+         LIMIT 25",
+    )
+    .fetch_all(&state.db)
+    .await
+    {
+        Ok(r) => r,
+        Err(_) => return,
+    };
+
+    for row in rows {
+        match state
+            .webhooks
+            .dispatch(&row.url, &row.api_token_hash, &row.event, &row.payload)
+            .await
+        {
+            Ok(_) => {
+                let _ = sqlx::query("DELETE FROM bot_webhook_deliveries WHERE id = $1")
+                    .bind(row.id)
+                    .execute(&state.db)
+                    .await;
+            }
+            Err(err) => {
+                record_bot_error(&state.db, row.bot_id, &row.event, &err).await;
+                let next_attempts = row.attempts + 1;
+                if next_attempts >= row.max_attempts {
+                    let _ = sqlx::query("DELETE FROM bot_webhook_deliveries WHERE id = $1")
+                        .bind(row.id)
+                        .execute(&state.db)
+                        .await;
+                } else {
+                    let backoff_secs = 15_i64 * (1_i64 << next_attempts.min(5));
+                    let _ = sqlx::query(
+                        "UPDATE bot_webhook_deliveries
+                         SET attempts = $1, next_attempt_at = NOW() + ($2 * INTERVAL '1 second'), last_error = $3
+                         WHERE id = $4",
+                    )
+                    .bind(next_attempts)
+                    .bind(backoff_secs)
+                    .bind(&err.message)
+                    .bind(row.id)
+                    .execute(&state.db)
+                    .await;
+                }
+            }
+        }
+    }
+}
+
+pub async fn cleanup_expired_messages(state: &AppState) {
+    let rows: Vec<(Uuid, Uuid)> = match sqlx::query_as(
+        "DELETE FROM messages
+         WHERE id IN (
+             SELECT id FROM messages WHERE expires_at IS NOT NULL AND expires_at <= NOW() LIMIT 100
+         )
+         RETURNING id, chat_id",
+    )
+    .fetch_all(&state.db)
+    .await
+    {
+        Ok(r) => r,
+        Err(_) => return,
+    };
+
+    for (msg_id, chat_id) in rows {
+        if let Ok(members) = chat_member_ids(&state.db, chat_id).await {
+            let _ = super::chat_actions::broadcast_message(
+                state,
+                &members,
+                "message.deleted",
+                serde_json::json!({"id": msg_id, "chat_id": chat_id}),
+            )
+            .await;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1584,8 +2003,7 @@ mod tests {
         let card = BotCard {
             title: Some("Deploy OK".into()),
             severity: Some("success".into()),
-            fields: vec![],
-            footer: None,
+            ..Default::default()
         };
         assert_eq!(plain_push_preview("", Some(&card)), "Deploy OK");
     }
