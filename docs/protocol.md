@@ -35,7 +35,7 @@ Creating a bot or calling `POST /api/v1/bots/:id/reroll-token` as its owner retu
 **Upgrade from the two-key format** — Migration 0009 revokes both previous credentials and preserves bots, chats and messages. Open each existing bot profile and issue a token before enabling the integration. A blank `token_prefix` means the bot cannot accept API requests yet.
 
 - **n8n to Seika** — Use HTTP Request with Bearer authentication. POST JSON (or `multipart/form-data` when uploading files) such as `{"title":"Hello","body":"World"}` to the bot's `webhook_path` on your Seika host. Omit `chat` for the owner's direct chat. The response contains the message `id`.
-- **Message formatting in `body`** — Clients render Markdown (raw HTML is disabled) plus `[spoiler]...[/spoiler]`, `[spoiler="Title"]...[/spoiler]`, `[box]...[/box]` (copyable raw text field), and `[box]...[/hide]` (masked copyable raw text field with reveal toggle).
+- **Message formatting in `body`** — Clients render Markdown (raw HTML is disabled) plus `[spoiler]...[/spoiler]`, `[spoiler="Title"]...[/spoiler]`, `[box]...[/box]` (single-line copyable raw text field: newlines become spaces, overflows scroll horizontally with a soft right-edge fade before the buttons and allow partial selection), and `[box]...[/hide]` (same field masked until revealed; scrolling and selection activate only when revealed).
 
 ## WebSocket (`/api/v1/ws?token=<access_token>`)
 

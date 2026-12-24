@@ -78,7 +78,7 @@ The same endpoint also accepts `multipart/form-data` so files and poster images 
 | Field | Required | Type | Description |
 |---|---|---|---|
 | `title` | Yes | string | Message title (`1..256` characters). |
-| `body` | No | string | Message text (`0..16000` bytes). Clients render Markdown plus `[spoiler]...[/spoiler]`, `[spoiler="Title"]...[/spoiler]`, `[box]...[/box]` (copyable raw field), and `[box]...[/hide]` (masked copyable raw field with reveal toggle); raw HTML is disabled. |
+| `body` | No | string | Message text (`0..16000` bytes). Clients render Markdown plus `[spoiler]...[/spoiler]`, `[spoiler="Title"]...[/spoiler]`, `[box]...[/box]` (single-line copyable raw field: newlines become spaces, overflows scroll horizontally with a right-edge fade before the buttons and allow partial selection), and `[box]...[/hide]` (same field masked until revealed); raw HTML is disabled. |
 | `chat` | No | UUID | Target chat ID. Omit to post to the owner's direct chat with the bot. |
 | `attachments` | No | UUID[] / files | Up to `16` attached files (UUIDs in JSON mode, or repeated `attachments`/`file` file parts in multipart mode). |
 | `image_url` | No | string | External `http://` or `https://` poster URL without credentials. Loaded directly by clients (respecting the user's external images setting) and passed through for push previews. |
