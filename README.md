@@ -51,13 +51,178 @@ Seika Server is a self-hosted Rust (`Axum`) backend, isolated web administration
 
 ---
 
+<details>
+<summary><h2>Bot Integration (API &amp; n8n)</h2></summary>
+
+### 1. Token Model & Permissions
+
+- Creating a bot (or rotating its credential via `POST /api/v1/bots/{id}/reroll-token` as the bot owner) returns one full `api_token` once, formatted as `token_<64 hex chars>` (70 characters total). Save the entire string including `token_` in a secret/credential store.
+- A blank `token_prefix` in the bot profile means no active token exists yet; issue/rotate a token before enabling any integration.
+- The **same single token** is used in both directions:
+  - **Sending to Seika:** `Authorization: Bearer <api_token>`
+  - **Verifying events from Seika:** HMAC-SHA256 key = full `<api_token>` (without `Bearer `)
+- Rotating the token immediately revokes both inbound posting and outbound signature verification for the old value.
+- Bots are private (`is_private = true`) by default. A bot always has a direct chat with its owner, and can post to any group chat (or another user's bot DM) only if it is already added to that `chat_id` (otherwise the server returns HTTP `403`).
+
+### 2. Sending & Editing Messages (n8n → Seika)
+
+Send an HTTP `POST` request to the bot's inbound webhook endpoint (using either the bot's `username` or UUID):
+
+```http
+POST https://<SEIKA_DOMAIN>/api/v1/webhooks/bot/<username_or_uuid>
+Authorization: Bearer token_<64_hex_chars>
+Content-Type: application/json
+```
+
+**Request JSON fields:**
+
+| Field | Required | Type | Description |
+|---|---|---|---|
+| `content` | Yes | string | Message body (`1..16000` characters). Clients render Markdown and safe inert HTML. |
+| `chat_id` | No | UUID | Target chat ID. Omit to post to the owner's direct chat with the bot. Pass the incoming event's `chat_id` to reply in the same chat. |
+| `buttons` | No | array | Up to `16` interactive buttons attached below the message. |
+| `update_message_id` | No | UUID | Existing message ID previously sent by this bot in the same `chat_id` to update `content` and `buttons` in place. |
+
+**Button object schema (`buttons[]`):**
+
+| Field | Required | Type | Description |
+|---|---|---|---|
+| `id` | Yes | string | Action identifier returned as `action_id` when clicked. |
+| `label` | Yes | string | Button text shown to users. |
+| `style` | No | string | `"secondary"` (default), `"primary"`, or `"danger"`. |
+| `payload` | No | any JSON | Arbitrary JSON echoed back on `action_click`. |
+| `confirm` | No | string | Optional confirmation prompt displayed before sending the click. |
+
+**Example — send a message with buttons:**
+
+```json
+{
+  "chat_id": "01950000-0000-7000-8000-000000000001",
+  "content": "**Deployment ready**\nChoose an action below.",
+  "buttons": [
+    {
+      "id": "deploy_prod",
+      "label": "Deploy",
+      "style": "primary",
+      "payload": { "env": "prod", "release": "1.2.3" },
+      "confirm": "Deploy 1.2.3 to production?"
+    },
+    {
+      "id": "cancel",
+      "label": "Cancel",
+      "style": "danger"
+    }
+  ]
+}
+```
+
+**Example — edit that message in place:**
+
+```json
+{
+  "chat_id": "01950000-0000-7000-8000-000000000001",
+  "update_message_id": "01950000-0000-7000-8000-000000000099",
+  "content": "**Deployment finished**",
+  "buttons": []
+}
+```
+
+**Response (`200 OK`):** returns the created or updated message JSON including `"id"` (save this if you plan to edit it later with `update_message_id`), `"chat_id"`, `"sender_bot_id"`, `"sender_name"`, `"content"`, `"buttons"`, and timestamps. Bot inbound webhooks currently accept JSON messages/buttons/edits only (no binary file uploads).
+
+### 3. Receiving Events (Seika → n8n)
+
+Set `outbound_webhook_url` in the bot profile and enable the triggers you need:
+
+- `trigger_dm` — fires a `message` event whenever a user messages the bot in a direct chat.
+- `trigger_mentions` — fires a `message` event in group chats when a message contains `@<bot_name>` (case-insensitive match against the bot's display `name`).
+- `trigger_buttons` — fires an `action_click` event when a user clicks one of the bot's message buttons.
+
+**Delivery rules & SSRF allowlist:**
+
+- For local or private receivers (such as an internal `n8n` container or LAN IP), add the hostname or wildcard prefix to `WEBHOOK_ALLOWED_PRIVATE_HOSTS` in `deploy/.env` (e.g. `WEBHOOK_ALLOWED_PRIVATE_HOSTS=n8n,192.168.1.*`). Otherwise private/loopback/local targets are blocked.
+- Seika enforces a **10-second** request timeout and **does not follow HTTP redirects** (`3xx` responses fail delivery). Use the final direct webhook URL.
+
+**Headers sent by Seika:**
+
+| Header | Value |
+|---|---|
+| `Content-Type` | `application/json` |
+| `X-Seika-Event` | `"message"` or `"action_click"` |
+| `X-Seika-Timestamp` | Unix timestamp in seconds (ASCII string) |
+| `X-Seika-Signature` | `sha256=<lowercase hex HMAC-SHA256>` |
+
+**Signature verification:**
+
+Compute `HMAC-SHA256` with the full `api_token` (including `token_`, without `Bearer `) as the key over the exact UTF-8 string `"<X-Seika-Timestamp>.<raw_request_body>"`, prepend `sha256=`, verify timestamp freshness (e.g. within ±300 seconds), and compare against `X-Seika-Signature` in constant time. Never put the token inside the outbound webhook URL.
+
+**Payload — `message` event:**
+
+```json
+{
+  "event": "message",
+  "bot_id": "01950000-0000-7000-8000-000000000010",
+  "chat_id": "01950000-0000-7000-8000-000000000001",
+  "message_id": "01950000-0000-7000-8000-000000000042",
+  "sender_user_id": "01950000-0000-7000-8000-000000000005",
+  "sender_name": "Alice",
+  "content": "Status?",
+  "is_direct": true,
+  "timestamp": "2026-12-24T00:00:00Z"
+}
+```
+
+Any response body returned to a `message` event is ignored. To reply, call `POST /api/v1/webhooks/bot/<username_or_uuid>` with `"chat_id"` from the event.
+
+**Payload — `action_click` event:**
+
+```json
+{
+  "event": "action_click",
+  "bot_id": "01950000-0000-7000-8000-000000000010",
+  "chat_id": "01950000-0000-7000-8000-000000000001",
+  "message_id": "01950000-0000-7000-8000-000000000099",
+  "action_id": "deploy_prod",
+  "label": "Deploy",
+  "payload": { "env": "prod", "release": "1.2.3" },
+  "user": {
+    "id": "01950000-0000-7000-8000-000000000005",
+    "username": "alice",
+    "display_name": "Alice"
+  },
+  "timestamp": "2026-12-24T00:00:00Z"
+}
+```
+
+**Synchronous response to `action_click` (optional):**
+
+If the webhook responds with HTTP `200` and a JSON body, Seika immediately applies the update to the clicked message without requiring a second API call (all fields are optional; an empty `200 OK` simply acknowledges the click):
+
+```json
+{
+  "update_content": "Deployed 1.2.3 by Alice",
+  "update_buttons": [],
+  "ephemeral_notice": "Deployment started"
+}
+```
+
+### 4. Quick n8n Setup
+
+1. **Incoming trigger (`Webhook` node):** set **HTTP Method** to `POST`. Enable **Raw Body** in options if verifying `X-Seika-Signature`. Use **Respond Immediately** for `message` flows, or **Using 'Respond to Webhook' Node** if returning `update_content` / `update_buttons` / `ephemeral_notice` on `action_click`.
+2. **Verify signature (`Code` node, recommended):** check `Math.abs(Date.now() / 1000 - Number(headers['x-seika-timestamp'])) <= 300` and verify `x-seika-signature` matches `sha256=` + `crypto.createHmac('sha256', BOT_TOKEN).update(timestamp + '.' + rawBody).digest('hex')` via `crypto.timingSafeEqual`.
+3. **Branch by event (`Switch` / `IF` node):** inspect `{{$json.headers['x-seika-event']}}` (or `{{$json.body.event}}`) for `"message"` vs `"action_click"`.
+4. **Reply (`HTTP Request` node):** `POST https://<SEIKA_DOMAIN>/api/v1/webhooks/bot/<bot_username>`, **Authentication** = Generic Credential → Header Auth (`Authorization: Bearer token_...`) or Bearer Auth with the full `token_...`, **Body Content Type** = JSON, setting `"chat_id": "{{ $json.body.chat_id }}"` and `"content"`.
+
+</details>
+
+---
+
 ## Installation & Usage
 
 ### Architecture & Format Support
 
 | Architecture | Status |
 |---|---|
-| `x86_64` (`linux/amd64`) | Unverified |
+| `x86_64` (`linux/amd64`) | ❌ |
 | `arm64` (`linux/arm64`) | ❌ |
 
 ### Release Scheme
@@ -66,15 +231,29 @@ Manual feature and fix releases are published from `main` via [Releases](https:/
 
 ### Docker / Self-Hosting
 
-Copy `.env.example` to `.env`, populate strong secrets and `SEIKA_DOMAIN`, and start the stack from `deploy/`:
+Copy [`.env.example`](.env.example) to `deploy/.env`, fill in strong secrets and `SEIKA_DOMAIN`, and start the stack using [`deploy/docker-compose.yml`](deploy/docker-compose.yml). The core service uses the stable GHCR image with an optional `APP_TAG` pin left unset by default:
 
 ```yaml
 services:
   seika-server:
     image: ghcr.io/yrmuq/seika-server:${APP_TAG:-latest}
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      livekit:
+        condition: service_started
+    env_file:
+      - .env
+    ports:
+      - "${ADMIN_HOST_BIND:-127.0.0.1}:8081:8081"
+    volumes:
+      - seika_storage:/data/storage
 ```
 
-Use the full [`deploy/docker-compose.yml`](deploy/docker-compose.yml) (add `--profile ntfy` to enable the bundled `ntfy` push relay):
+Run the full stack from [`deploy/docker-compose.yml`](deploy/docker-compose.yml) (add `--profile ntfy` to enable the bundled `ntfy` push relay):
 
 ```bash
 cp .env.example deploy/.env
@@ -91,9 +270,10 @@ docker compose -f deploy/docker-compose.yml up -d
 | Container Path | Purpose |
 |---|---|
 | `/data/storage` | AES-256-GCM encrypted user uploads and avatars (when `STORAGE_BACKEND=local`). |
-| `/var/lib/postgresql/data` | PostgreSQL 18 database volume. |
-| `/data` (Redis) | Redis 8 append-only state volume. |
+| `/var/lib/postgresql/data` | PostgreSQL database volume. |
+| `/data` (Redis) | Redis append-only state volume. |
 | `/data` (Caddy) | Automatic Let's Encrypt TLS certificates and keys. |
+| `/config` (Caddy) | Caddy persisted configuration state. |
 | `/var/cache/ntfy` | Optional `ntfy` notification cache (when `--profile ntfy` is enabled). |
 
 On first launch, open the isolated admin panel (`http://127.0.0.1:8081` via SSH tunnel or your VPN interface), sign in with `SEIKA_ROOT_USERNAME` / `SEIKA_ROOT_PASSWORD`, and complete mandatory TOTP enrollment.
