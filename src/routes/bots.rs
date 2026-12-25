@@ -796,7 +796,11 @@ pub(super) fn plain_push_preview(body: &str, title: &str) -> String {
                 if hidden {
                     out.push_str("Hidden");
                 } else {
-                    out.push_str(raw[i + box_open.len()..close_at].trim_matches(['\r', '\n']));
+                    let flat = raw[i + box_open.len()..close_at]
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    out.push_str(&flat);
                 }
                 i = next_i;
                 last = i;
@@ -817,12 +821,25 @@ pub(super) fn plain_push_preview(body: &str, title: &str) -> String {
     if last < raw.len() {
         out.push_str(&raw[last..].replace(['*', '`', '_'], ""));
     }
-    out.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(160)
-        .collect()
+    let normalized = out.replace("\r\n", "\n").replace('\r', "\n");
+    let mut lines: Vec<String> = Vec::new();
+    let mut prev_blank = true;
+    for raw_line in normalized.split('\n') {
+        let line = raw_line.split_whitespace().collect::<Vec<_>>().join(" ");
+        if line.is_empty() {
+            if !prev_blank {
+                lines.push(String::new());
+                prev_blank = true;
+            }
+        } else {
+            lines.push(line);
+            prev_blank = false;
+        }
+    }
+    while lines.last().is_some_and(String::is_empty) {
+        lines.pop();
+    }
+    lines.join("\n").chars().take(500).collect()
 }
 
 async fn store_bot_file(
@@ -1407,6 +1424,14 @@ mod tests {
         assert_eq!(
             plain_push_preview("Key: [box]pw[/hide] `[box]lit[/hide]`", ""),
             "Key: Hidden [box]lit[/hide]"
+        );
+        assert_eq!(
+            plain_push_preview("Line 1\r\nLine 2\n\n\nLine 3", ""),
+            "Line 1\nLine 2\n\nLine 3"
+        );
+        assert_eq!(
+            plain_push_preview("Host:\n[box]line1\nline2[/box]\nDone", ""),
+            "Host:\nline1 line2\nDone"
         );
     }
 }
