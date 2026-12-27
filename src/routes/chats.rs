@@ -1044,20 +1044,24 @@ async fn leave_group(
     let req = req.map(|Json(v)| v).unwrap_or_default();
     require_membership(&state.db, chat_id, auth.id).await?;
 
-    let row: (String, String, Option<Uuid>) =
-        sqlx::query_as("SELECT kind, governance_mode, owner_id FROM chats WHERE id = $1")
+    let mut tx = state.db.begin().await?;
+    let (kind, gov, owner_id): (String, String, Option<Uuid>) =
+        sqlx::query_as("SELECT kind,governance_mode,owner_id FROM chats WHERE id=$1 FOR UPDATE")
             .bind(chat_id)
-            .fetch_one(&state.db)
-            .await?;
-
-    let (kind, gov, owner_id) = row;
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| ApiError::not_found("Chat not found"))?;
     if kind != "group" {
         return Err(ApiError::invalid_governance("Cannot leave a direct chat"));
     }
-
-    let members = chat_member_ids(&state.db, chat_id).await?;
-    let mut tx = state.db.begin().await?;
-
+    let members: Vec<Uuid> =
+        sqlx::query_scalar("SELECT user_id FROM chat_members WHERE chat_id=$1")
+            .bind(chat_id)
+            .fetch_all(&mut *tx)
+            .await?;
+    if !members.contains(&auth.id) {
+        return Err(ApiError::forbidden("Membership ended"));
+    }
     if gov == "owner" && owner_id == Some(auth.id) {
         let other_members: Vec<Uuid> = members
             .iter()
@@ -1606,6 +1610,8 @@ pub(super) async fn delete_locked(db: &mut sqlx::PgConnection, chat: Uuid) -> Ap
         .bind(chat)
         .execute(&mut *db)
         .await?;
+    sqlx::query("DELETE FROM audit_logs WHERE action='message.accepted' AND target_type='chat' AND target_id=$1")
+        .bind(chat.to_string()).execute(&mut *db).await?;
     sqlx::query("UPDATE files SET expires_at=NOW() WHERE chat_id=$1")
         .bind(chat)
         .execute(&mut *db)

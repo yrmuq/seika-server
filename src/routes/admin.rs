@@ -336,7 +336,11 @@ async fn delete_user(
     for id in ids {
         removed.push(super::bots::remove_bot(&mut tx, id).await?);
     }
-    sqlx::query("DELETE FROM users WHERE id = $1 FOR UPDATE")
+    sqlx::query("DELETE FROM audit_logs WHERE action='message.accepted' AND actor_id=$1")
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM users WHERE id = $1")
         .bind(user_id)
         .execute(&mut *tx)
         .await?;

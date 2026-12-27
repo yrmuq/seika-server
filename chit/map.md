@@ -24,4 +24,4 @@
 - `migrations/0012_bot_features.sql` — historical bot feature migration superseded by 0014.
 - `migrations/0013_bot_full.sql` — historical bot expansion migration superseded by 0014.
 - `migrations/0014_simplify_bot_messages.sql` — renames `messages.content` → `body`, `messages.reply_to` → `reply`, and `bots.allow_critical_push` → `critical_push`; adds top-level `messages.title`, `image_url`, and `image_file` (backfilled from `card`); converts link buttons to `{ sign, url }`; removes `card`, `external_id`, `metadata`, `expires_at`, `chats.topic`, `bots.recent_errors`, outbound webhook columns, and `bot_webhook_deliveries`.
-- `packaging/image/database.sh` and `session.py` test a disposable PostgreSQL cluster, persistence after replacement, the running image and session invalidation.
+- `packaging/image/database.sh` and `session.py` test a disposable PostgreSQL cluster, persistence after replacement, the running image, vote counts after leaving, account and bot removal and session invalidation.

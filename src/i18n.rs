@@ -1,7 +1,9 @@
+#[cfg(test)]
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
+#[cfg(test)]
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub struct Catalog {
@@ -10,6 +12,7 @@ pub struct Catalog {
     pub entries: HashMap<u32, String>,
 }
 
+#[cfg(test)]
 impl Catalog {
     pub fn parse(raw: &str) -> Self {
         let text = raw.strip_prefix('\u{feff}').unwrap_or(raw);
@@ -78,10 +81,12 @@ pub fn load_safe_catalog_file(dir: &Path, filename: &str) -> Option<String> {
     fs::read_to_string(canonical_file).ok()
 }
 
+#[cfg(test)]
 fn placeholders_match(source: &str, translated: &str) -> bool {
     extract_placeholders(source) == extract_placeholders(translated)
 }
 
+#[cfg(test)]
 fn extract_placeholders(text: &str) -> Vec<String> {
     let mut found = Vec::new();
     let mut chars = text.chars().peekable();

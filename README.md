@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="assets/logo.webp" alt="Seika" width="96">
+
 # Seika Server
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
@@ -14,6 +16,8 @@
 ---
 
 Seika Server is a self-hosted Rust (`Axum`) backend, isolated web administration panel, and Docker Compose stack paired with LiveKit SFU for high-FPS screen sharing, high-bitrate Opus voice/video calls, chats, files, and interactive webhook bots. Every database identifier uses UUIDv7 and relative storage keys so migrating to a new domain only requires changing `SEIKA_DOMAIN` in `.env` and restarting the stack.
+
+<table align="center"><tr><td align="center"><img src="assets/screenshot-dark.webp" alt="Dark Theme"><br>Dark Theme</td><td align="center"><img src="assets/screenshot-light.webp" alt="Light Theme"><br>Light Theme</td></tr></table>
 
 ---
 

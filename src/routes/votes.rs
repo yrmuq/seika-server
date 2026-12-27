@@ -588,6 +588,13 @@ async fn cast_ballot(
     Ok(Json(detail))
 }
 
+async fn discard_departed_ballots(db: &mut sqlx::PgConnection, vote: &VoteRow) -> ApiResult<()> {
+    sqlx::query("DELETE FROM group_vote_ballots b WHERE b.vote_id=$1 AND NOT EXISTS
+        (SELECT FROM chat_members cm WHERE cm.chat_id=$2 AND cm.user_id=b.user_id AND cm.joined_at<=b.cast_at)")
+        .bind(vote.id).bind(vote.chat_id).execute(db).await?;
+    Ok(())
+}
+
 async fn try_resolve_binary_vote(state: &AppState, vote_id: Uuid) -> ApiResult<bool> {
     let mut tx = state.db.begin().await?;
     let vote: Option<VoteRow> = sqlx::query_as(
@@ -623,6 +630,7 @@ async fn try_resolve_binary_vote(state: &AppState, vote_id: Uuid) -> ApiResult<b
     .fetch_one(&mut *tx)
     .await?;
 
+    discard_departed_ballots(&mut tx, &vote).await?;
     match evaluate_binary_vote(yes as usize, no as usize, total_members as usize) {
         BinaryVoteOutcome::Open => Ok(false),
         BinaryVoteOutcome::Rejected => {
@@ -776,6 +784,7 @@ async fn finalize_one(db: &sqlx::PgPool, vote: &VoteRow) -> ApiResult<bool> {
         .bind(vote.chat_id)
         .execute(&mut *tx)
         .await?;
+    discard_departed_ballots(&mut tx, vote).await?;
     let mut winning = None;
     if matches!(vote.kind.as_str(), "change_name" | "change_avatar") {
         let winner:Option<(Uuid,Option<String>,Option<String>)>=sqlx::query_as(

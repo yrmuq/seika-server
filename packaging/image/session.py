@@ -59,6 +59,29 @@ assert request("chats", token=token)[0]["last_message_preview"] == "Hidden"
 request(path, {"body": "reply", "reply": message}, token)
 assert request(path, token=token)[1]["quote"]["text"] == "Hidden"
 assert request(path + "?id=" + message, token=token)[0]["id"] == message
+peers = [sign_in(PUBLIC, "voter-" + secrets.token_hex(4), secrets.token_hex(18), True)
+         for _ in range(2)]
+voting = request("chats/group", {"name": "Voting", "governance_mode": "communist",
+                                "member_ids": [p["user"]["id"] for p in peers]}, token)
+chat = "chats/" + voting["id"]
+vote = request(chat + "/votes", {"kind": "change_privacy", "target_private": False}, token)
+request(chat + "/leave", {}, token)
+for count, peer in enumerate(peers, 1):
+    result = request("votes/" + vote["id"] + "/cast", {"approve": True}, peer["access_token"])
+    assert result["yes_votes"] == count and result["total_members"] == 2
+    assert result["status"] == ("open" if count == 1 else "passed")
+with concurrent.futures.ThreadPoolExecutor(4) as pool:
+    direct = list(pool.map(lambda _: request("chats/direct", {"peer_user_id": peers[0]["user"]["id"]},
+                                             token), range(4)))
+assert len({r["id"] for r in direct}) == 1
+bot = request("bots", {"name": "Example"}, token)
+request("bots/" + bot["id"], token=root, base=ADMIN, method="DELETE")
+assert all(r["id"] != bot["dm_chat_id"] for r in request("chats", token=token))
+owner = peers[1]
+bot = request("bots", {"name": "Owned"}, owner["access_token"])
+request("users/" + owner["user"]["id"], token=root, base=ADMIN, method="DELETE")
+request("chats", token=owner["access_token"], status=401)
+assert all(r["id"] != bot["dm_chat_id"] for r in request("chats", token=root, base=ADMIN))
 target = "users/" + user["user"]["id"]
 request(target, token=root, base=ADMIN, method="DELETE", status=400)
 request(target, {"new_password": secrets.token_hex(18)}, root, base=ADMIN, method="PATCH")

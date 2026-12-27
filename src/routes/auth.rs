@@ -206,6 +206,9 @@ async fn login(
     State(state): State<AppState>,
     Json(req): Json<LoginRequest>,
 ) -> ApiResult<Json<AuthChallengeResponse>> {
+    if req.username.len() > 128 {
+        return Err(ApiError::bad_credentials("Invalid username or password"));
+    }
     let key = format!("login:{}", req.username.trim().to_ascii_lowercase());
     state.guard.check_rate(&key)?;
     state.guard.check_not_locked(&key)?;

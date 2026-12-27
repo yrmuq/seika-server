@@ -92,7 +92,7 @@ pub async fn check_session(
             .await?;
 
     let (is_root, is_disabled, totp_verified) =
-        row.ok_or_else(|| ApiError::invalid_token("Account no longer exists"))?;
+        row.ok_or_else(|| ApiError::invalid_token("Account or session no longer active"))?;
     if is_disabled {
         return Err(ApiError::account_locked("Account is disabled"));
     }
