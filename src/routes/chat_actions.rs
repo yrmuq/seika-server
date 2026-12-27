@@ -153,10 +153,7 @@ async fn apply_locked(
                 .fetch_all(&mut *tx)
                 .await?;
                 if peers.is_empty() {
-                    sqlx::query("DELETE FROM chats WHERE id=$1")
-                        .bind(chat.id)
-                        .execute(&mut *tx)
-                        .await?;
+                    super::chats::delete_locked(tx, chat.id).await?;
                 } else {
                     if chat.governance_mode == "owner" && chat.owner_id == Some(user) {
                         return Err(ApiError::invalid_governance(

@@ -17,6 +17,16 @@ Seika Server is a self-hosted Rust (`Axum`) backend, isolated web administration
 
 ---
 
+## Upgrading existing installations
+
+Before recreating PostgreSQL, stop application writes, take a verified logical backup and inspect the running container's mounts. Older stacks mounted the named volume at the child data directory. PostgreSQL 18 can hold the actual cluster in a different, anonymous volume mounted at the parent directory. Set `SEIKA_PG_VOLUME` to the existing parent volume name after verifying it contains `18/docker/PG_VERSION`, or restore the backup into the new volume before starting Seika. Check user and message counts before resuming writes. Keep the original volume until the restore is verified. Never run `down -v` during this change.
+
+Set `SEIKA_ROOT_PASSWORD` for first initialization. Use `/api/v1/ready` to check database availability. `/api/v1/health` reports process health. A password or authenticator reset ends all sessions. Older access tokens require a refresh on upgrade.
+
+Clients may send a unique UUIDv7 in `client_id` for each new message. Keep the same value across retries. The receipt contains IDs only.
+
+Chat uploads that remain unreferenced for seven days are removed. Deleting a chat schedules its files for removal. Private uploads without a chat retain their configured lifetime. Bot responses use `push_queued` to indicate scheduling. `push_sent` is null when delivery is unknown.
+
 ## Features
 
 - **High-FPS Calls & Screen Sharing:** LiveKit SFU with AV1, H.265/HEVC, H.264, VP9, high-bitrate stereo Opus, ephemeral LiveKit E2EE call keys, and four screen-share presets (`low`, `medium`, `high`, `original`).
@@ -121,7 +131,7 @@ curl -X POST https://<SEIKA_DOMAIN>/api/v1/webhooks/bot/<username_or_uuid> \
   -F "attachments=@backup.log"
 ```
 
-**Response (`200 OK`):** returns `{ "id", "chat", "title", "body", "attachments", "image_url", "image_file", "buttons", "reply", "created_at", "push_sent" }`.
+**Response (`200 OK`):** returns `{ "id", "chat", "title", "body", "attachments", "image_url", "image_file", "buttons", "reply", "created_at", "push_queued", "push_sent" }`.
 
 ### 3. Quick n8n Setup
 
@@ -185,7 +195,7 @@ docker compose -f deploy/docker-compose.yml up -d
 | Container Path | Purpose |
 |---|---|
 | `/data/storage` | AES-256-GCM encrypted user uploads and avatars (when `STORAGE_BACKEND=local`). |
-| `/var/lib/postgresql/data` | PostgreSQL database volume. |
+| `/var/lib/postgresql` | PostgreSQL database volume. |
 | `/data` (Redis) | Redis append-only state volume. |
 | `/data` (Caddy) | Automatic Let's Encrypt TLS certificates and keys. |
 | `/config` (Caddy) | Caddy persisted configuration state. |
@@ -193,7 +203,7 @@ docker compose -f deploy/docker-compose.yml up -d
 
 On first launch, open the isolated admin panel (`http://127.0.0.1:8081` via SSH tunnel or your VPN interface), sign in with `SEIKA_ROOT_USERNAME` / `SEIKA_ROOT_PASSWORD`, and complete mandatory TOTP enrollment.
 
-PostgreSQL major upgrades follow standard `pg_dump` / `pg_restore` procedures on the persistent `/var/lib/postgresql/data` volume.
+PostgreSQL major upgrades follow standard `pg_dump` / `pg_restore` procedures on the persistent `/var/lib/postgresql` volume.
 
 ---
 

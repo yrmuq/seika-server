@@ -15,6 +15,7 @@ use crate::state::{AppState, AuthenticatedUser};
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/v1/health", get(health))
+        .route("/api/v1/ready", get(ready))
         .route("/api/v1/meta", get(meta))
         .route("/api/v1/ws", get(ws_handler))
         .route(
@@ -34,6 +35,19 @@ async fn health() -> Json<HealthResponse> {
         status: "ok",
         version: env!("CARGO_PKG_VERSION"),
     })
+}
+
+async fn ready(State(state): State<AppState>) -> axum::http::StatusCode {
+    use axum::http::StatusCode;
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        sqlx::query("SELECT 1").execute(&state.db),
+    )
+    .await
+    {
+        Ok(Ok(_)) => StatusCode::OK,
+        _ => StatusCode::SERVICE_UNAVAILABLE,
+    }
 }
 
 async fn meta(State(state): State<AppState>) -> Json<serde_json::Value> {
@@ -71,10 +85,16 @@ async fn ws_handler(
     }
     let user_id = Uuid::parse_str(&claims.sub)
         .map_err(|_| ApiError::invalid_token("Malformed user subject"))?;
-    Ok(ws.on_upgrade(move |socket| handle_socket(socket, state, user_id)))
+    crate::state::check_session(&state, user_id, claims.sid).await?;
+    Ok(ws.on_upgrade(move |socket| handle_socket(socket, state, user_id, claims)))
 }
 
-async fn handle_socket(socket: WebSocket, state: AppState, user_id: Uuid) {
+async fn handle_socket(
+    socket: WebSocket,
+    state: AppState,
+    user_id: Uuid,
+    claims: crate::auth::Claims,
+) {
     let was_online = state.ws.is_online(user_id);
     let (conn_id, mut rx) = state.ws.register(user_id);
     if !was_online {
@@ -82,28 +102,37 @@ async fn handle_socket(socket: WebSocket, state: AppState, user_id: Uuid) {
     }
     let (mut sender, mut receiver) = socket.split();
 
-    let send_task = tokio::spawn(async move {
-        while let Some(msg) = rx.recv().await {
-            if sender.send(Message::Text(msg.into())).await.is_err() {
-                break;
+    use tokio::time::{Duration, interval, timeout};
+    let mut recheck = interval(Duration::from_secs(15));
+    let expire = tokio::time::sleep(Duration::from_secs(
+        (claims.exp as u64).saturating_sub(chrono::Utc::now().timestamp() as u64),
+    ));
+    tokio::pin!(expire);
+    loop {
+        let frame = tokio::select! {
+            biased;
+            _=&mut expire=>break,
+            _=recheck.tick()=>{
+                if crate::state::check_session(&state,user_id,claims.sid).await.is_err(){break}
+                continue
             }
-        }
-    });
-
-    while let Some(Ok(frame)) = receiver.next().await {
-        match frame {
-            Message::Close(_) => break,
-            Message::Ping(_) => {}
-            _ => {
-                let _ = sqlx::query("UPDATE users SET last_seen_at = NOW() WHERE id = $1")
-                    .bind(user_id)
-                    .execute(&state.db)
-                    .await;
+            msg=rx.recv()=>match msg{
+                Some(text) if !rx.is_closed()=>Message::Text(text.into()),
+                _=>break,
+            },
+            incoming=receiver.next()=>match incoming{
+                Some(Ok(Message::Ping(data)))=>Message::Pong(data),
+                Some(Ok(Message::Close(_)))|Some(Err(_))|None=>break,
+                _=>continue,
             }
+        };
+        if !matches!(
+            timeout(Duration::from_secs(10), sender.send(frame)).await,
+            Ok(Ok(()))
+        ) {
+            break;
         }
     }
-
-    send_task.abort();
     state.ws.unregister(user_id, conn_id);
     if !state.ws.is_online(user_id) {
         let _ = sqlx::query("UPDATE users SET last_seen_at=NOW() WHERE id=$1")

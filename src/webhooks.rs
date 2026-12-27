@@ -17,7 +17,8 @@ pub fn validate_http_url(raw_url: &str, field: &str) -> ApiResult<String> {
             "{field} must be 1..2048 characters"
         )));
     }
-    let parsed = Url::parse(trimmed).map_err(|_| ApiError::validation(format!("Invalid {field}")))?;
+    let parsed =
+        Url::parse(trimmed).map_err(|_| ApiError::validation(format!("Invalid {field}")))?;
     if !matches!(parsed.scheme(), "http" | "https")
         || parsed.host_str().is_none()
         || !parsed.username().is_empty()
@@ -38,9 +39,7 @@ pub fn validate_buttons(buttons: &[BotButton]) -> ApiResult<Vec<BotButton>> {
     for btn in buttons {
         let sign = btn.sign.trim();
         if sign.is_empty() || sign.chars().count() > 64 {
-            return Err(ApiError::validation(
-                "Button sign must be 1..64 characters",
-            ));
+            return Err(ApiError::validation("Button sign must be 1..64 characters"));
         }
         let url = validate_http_url(&btn.url, "buttons[].url")?;
         out.push(BotButton {

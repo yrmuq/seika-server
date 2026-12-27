@@ -178,10 +178,11 @@ async fn change_password(
     Json(req): Json<ChangePasswordRequest>,
 ) -> ApiResult<Json<serde_json::Value>> {
     validate_password(&req.new_password)?;
+    let mut tx = state.db.begin().await?;
     let (current_hash,): (String,) =
-        sqlx::query_as("SELECT password_hash FROM users WHERE id = $1")
+        sqlx::query_as("SELECT password_hash FROM users WHERE id = $1 FOR UPDATE")
             .bind(auth.id)
-            .fetch_one(&state.db)
+            .fetch_one(&mut *tx)
             .await?;
 
     if !verify_password(&req.current_password, &current_hash) {
@@ -192,17 +193,12 @@ async fn change_password(
     sqlx::query("UPDATE users SET password_hash = $1 WHERE id = $2")
         .bind(&new_hash)
         .bind(auth.id)
-        .execute(&state.db)
+        .execute(&mut *tx)
         .await?;
 
-    // Revoke existing refresh sessions on password change
-    sqlx::query(
-        "UPDATE refresh_sessions SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL",
-    )
-    .bind(auth.id)
-    .execute(&state.db)
-    .await?;
-
+    super::auth::revoke_sessions(&mut tx, auth.id).await?;
+    tx.commit().await?;
+    state.ws.disconnect(auth.id);
     Ok(Json(serde_json::json!({ "status": "password_updated" })))
 }
 
@@ -292,12 +288,39 @@ async fn list_users(
     Ok(Json(list))
 }
 
+static UPLOAD_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+pub(super) fn upload_slot() -> ApiResult<tokio::sync::SemaphorePermit<'static>> {
+    UPLOAD_SLOTS
+        .try_acquire()
+        .map_err(|_| ApiError::rate_limited())
+}
+
+pub(super) async fn bounded_field(
+    mut field: axum::extract::multipart::Field<'_>,
+    limit: usize,
+) -> ApiResult<Vec<u8>> {
+    let mut data = Vec::new();
+    while let Some(chunk) = field
+        .chunk()
+        .await
+        .map_err(|_| ApiError::file_rejected("Upload read failed"))?
+    {
+        if chunk.len() > limit.saturating_sub(data.len()) {
+            return Err(ApiError::file_rejected("File exceeds upload limit"));
+        }
+        data.extend_from_slice(&chunk);
+    }
+    Ok(data)
+}
+
 async fn upload_file(
     State(state): State<AppState>,
     AuthenticatedUser(auth): AuthenticatedUser,
     mut multipart: Multipart,
 ) -> ApiResult<Json<serde_json::Value>> {
     let mut chat_id: Option<Uuid> = None;
+    let _slot = upload_slot()?;
     let mut file_bytes: Option<Vec<u8>> = None;
     let mut filename = String::from("upload.bin");
     let mut content_type = String::from("application/octet-stream");
@@ -331,17 +354,10 @@ async fn upload_file(
                         .first_or_octet_stream()
                         .to_string();
                 }
-                let data = field
-                    .bytes()
-                    .await
-                    .map_err(|e| ApiError::file_rejected(format!("Upload read failed: {e}")))?;
-                if data.len() > state.config.max_file_size_bytes() {
-                    return Err(ApiError::file_rejected(format!(
-                        "File exceeds MAX_FILE_SIZE_MB ({} MB)",
-                        state.config.max_file_size_mb
-                    )));
+                if file_bytes.is_some() {
+                    return Err(ApiError::validation("Expected one file"));
                 }
-                file_bytes = Some(data.to_vec());
+                file_bytes = Some(bounded_field(field, state.config.max_file_size_bytes()).await?);
             }
             _ => {}
         }
@@ -363,7 +379,8 @@ async fn upload_file(
 
     let file_id = Uuid::now_v7();
     let storage_key = format!("files/{file_id}");
-    state.storage.put(&storage_key, &bytes).await?;
+    let size = bytes.len();
+    state.storage.put_owned(&storage_key, bytes).await?;
 
     let expires_at = if state.config.file_ttl_days > 0 {
         Some(Utc::now() + Duration::days(state.config.file_ttl_days as i64))
@@ -371,7 +388,7 @@ async fn upload_file(
         None
     };
 
-    sqlx::query(
+    let result=sqlx::query(
         "INSERT INTO files (id, uploader_id, chat_id, storage_key, filename, content_type, size_bytes, expires_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
     )
@@ -381,16 +398,20 @@ async fn upload_file(
     .bind(&storage_key)
     .bind(&filename)
     .bind(&content_type)
-    .bind(bytes.len() as i64)
+    .bind(size as i64)
     .bind(expires_at)
     .execute(&state.db)
-    .await?;
+    .await;
+    if let Err(e) = result {
+        let _ = state.storage.delete(&storage_key).await;
+        return Err(e.into());
+    }
 
     Ok(Json(serde_json::json!({
         "id": file_id,
         "filename": filename,
         "content_type": content_type,
-        "size_bytes": bytes.len(),
+        "size_bytes": size,
         "url": format!("/api/v1/files/{file_id}"),
         "expires_at": expires_at,
     })))
@@ -460,10 +481,7 @@ pub async fn read_avatar_upload(multipart: &mut Multipart) -> ApiResult<(Vec<u8>
         .map_err(|e| ApiError::file_rejected(format!("Avatar upload error: {e}")))?
     {
         if field.name() == Some("avatar") || field.name() == Some("file") {
-            let data = field
-                .bytes()
-                .await
-                .map_err(|e| ApiError::file_rejected(format!("Avatar read failed: {e}")))?;
+            let data = bounded_field(field, MAX_AVATAR_BYTES).await?;
             if data.is_empty() || data.len() > MAX_AVATAR_BYTES {
                 return Err(ApiError::file_rejected("Avatar must be 1 byte..5 MB"));
             }
@@ -473,7 +491,7 @@ pub async fn read_avatar_upload(multipart: &mut Multipart) -> ApiResult<(Vec<u8>
                     "Avatar must be a PNG, JPEG, WebP, or GIF image",
                 ));
             }
-            return Ok((data.to_vec(), mime));
+            return Ok((data, mime));
         }
     }
     Err(ApiError::validation("Missing 'avatar' multipart field"))

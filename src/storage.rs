@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::aead::{Aead, AeadInPlace, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 use chrono::Utc;
 use hmac::{Hmac, Mac};
@@ -41,18 +41,24 @@ impl Storage {
     }
 
     pub fn encrypt_blob(&self, plaintext: &[u8]) -> ApiResult<Vec<u8>> {
+        self.encrypt_owned(plaintext.to_vec())
+    }
+
+    fn encrypt_owned(&self, mut plaintext: Vec<u8>) -> ApiResult<Vec<u8>> {
         let cipher = Aes256Gcm::new_from_slice(&self.cipher_key)
             .map_err(|_| ApiError::storage_error("Invalid storage cipher key"))?;
         let mut nonce_bytes = [0u8; 12];
         OsRng.fill_bytes(&mut nonce_bytes);
         let nonce = Nonce::from_slice(&nonce_bytes);
-        let ciphertext = cipher
-            .encrypt(nonce, plaintext)
+        let n = plaintext.len();
+        plaintext.resize(n + 28, 0);
+        plaintext.copy_within(..n, 12);
+        plaintext[..12].copy_from_slice(&nonce_bytes);
+        let tag = cipher
+            .encrypt_in_place_detached(nonce, b"", &mut plaintext[12..12 + n])
             .map_err(|_| ApiError::storage_error("Failed to encrypt blob"))?;
-        let mut out = Vec::with_capacity(12 + ciphertext.len());
-        out.extend_from_slice(&nonce_bytes);
-        out.extend_from_slice(&ciphertext);
-        Ok(out)
+        plaintext[12 + n..].copy_from_slice(&tag);
+        Ok(plaintext)
     }
 
     pub fn decrypt_blob(&self, payload: &[u8]) -> ApiResult<Vec<u8>> {
@@ -69,7 +75,20 @@ impl Storage {
 
     pub async fn put(&self, key: &str, plaintext: &[u8]) -> ApiResult<()> {
         validate_key(key)?;
-        let encrypted = self.encrypt_blob(plaintext)?;
+        self.write_encrypted(key, self.encrypt_blob(plaintext)?)
+            .await
+    }
+
+    pub async fn put_owned(&self, key: &str, plaintext: Vec<u8>) -> ApiResult<()> {
+        validate_key(key)?;
+        let this = self.clone();
+        let data = tokio::task::spawn_blocking(move || this.encrypt_owned(plaintext))
+            .await
+            .map_err(|_| ApiError::storage_error("Storage worker stopped"))??;
+        self.write_encrypted(key, data).await
+    }
+
+    async fn write_encrypted(&self, key: &str, encrypted: Vec<u8>) -> ApiResult<()> {
         match &self.mode {
             StorageMode::Local { root } => {
                 let path = local_path(root, key)?;
@@ -136,7 +155,11 @@ impl Storage {
         match &self.mode {
             StorageMode::Local { root } => {
                 let path = local_path(root, key)?;
-                let _ = fs::remove_file(&path).await;
+                if let Err(e) = fs::remove_file(&path).await
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    return Err(ApiError::storage_error(format!("Delete failed: {e}")));
+                }
                 Ok(())
             }
             StorageMode::S3 {
@@ -146,11 +169,10 @@ impl Storage {
                 access_key,
                 secret_key,
             } => {
-                let _ = self
-                    .s3_request(
-                        "DELETE", endpoint, bucket, region, access_key, secret_key, key, None,
-                    )
-                    .await;
+                self.s3_request(
+                    "DELETE", endpoint, bucket, region, access_key, secret_key, key, None,
+                )
+                .await?;
                 Ok(())
             }
         }
@@ -222,6 +244,9 @@ impl Storage {
             .await
             .map_err(|e| ApiError::storage_error(format!("S3 request failed: {e}")))?;
 
+        if method == "DELETE" && resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(Vec::new());
+        }
         if !resp.status().is_success() {
             return Err(ApiError::storage_error(format!(
                 "S3 returned status {}",

@@ -296,17 +296,21 @@ async fn ensure_user_bot_dm(
     bot_name: &str,
 ) -> ApiResult<Uuid> {
     let direct_key = format!("bot:{bot_id}:{user_id}");
+    let mut tx = db.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
+        .bind(&direct_key)
+        .execute(&mut *tx)
+        .await?;
     if let Some((chat_id,)) =
         sqlx::query_as::<_, (Uuid,)>("SELECT id FROM chats WHERE direct_key = $1")
             .bind(&direct_key)
-            .fetch_optional(db)
+            .fetch_optional(&mut *tx)
             .await?
     {
         return Ok(chat_id);
     }
 
     let chat_id = Uuid::now_v7();
-    let mut tx = db.begin().await?;
     sqlx::query(
         "INSERT INTO chats (id, kind, name, governance_mode, direct_key)
          VALUES ($1, 'direct', $2, 'direct', $3)",
@@ -441,6 +445,49 @@ async fn update_bot(
     get_bot(State(state), AuthenticatedUser(auth), Path(bot_id)).await
 }
 
+pub(super) struct RemovedBot {
+    affected: Vec<(Uuid, Uuid)>,
+    avatar: Option<String>,
+}
+pub(super) async fn remove_bot(db: &mut sqlx::PgConnection, bot_id: Uuid) -> ApiResult<RemovedBot> {
+    let avatar = sqlx::query_scalar("SELECT avatar_key FROM bots WHERE id=$1 FOR UPDATE")
+        .bind(bot_id)
+        .fetch_optional(&mut *db)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Bot not found"))?;
+    let prefix = format!("bot:{bot_id}:%");
+    let affected=sqlx::query_as("SELECT c.id,cm.user_id FROM chats c JOIN chat_members cm ON cm.chat_id=c.id WHERE c.direct_key LIKE $1")
+        .bind(&prefix).fetch_all(&mut *db).await?;
+    let ids: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM chats WHERE direct_key LIKE $1")
+        .bind(&prefix)
+        .fetch_all(&mut *db)
+        .await?;
+    for id in ids {
+        super::chats::delete_locked(db, id).await?;
+    }
+    sqlx::query("DELETE FROM bots WHERE id=$1")
+        .bind(bot_id)
+        .execute(db)
+        .await?;
+    Ok(RemovedBot { affected, avatar })
+}
+
+pub(super) async fn notify_removed(state: &AppState, removed: RemovedBot) {
+    for (chat_id, user_id) in removed.affected {
+        state
+            .ws
+            .broadcast_to(
+                &[user_id],
+                "chat.preferences",
+                serde_json::json!({"chat_ids":[chat_id],"action":"delete"}),
+            )
+            .await;
+    }
+    if let Some(key) = removed.avatar {
+        let _ = state.storage.delete(&key).await;
+    }
+}
+
 async fn delete_bot(
     State(state): State<AppState>,
     AuthenticatedUser(auth): AuthenticatedUser,
@@ -451,43 +498,16 @@ async fn delete_bot(
             .bind(bot_id)
             .fetch_optional(&state.db)
             .await?;
-    let (owner_id, avatar_key) = row.ok_or_else(|| ApiError::not_found("Bot not found"))?;
+    let (owner_id, _) = row.ok_or_else(|| ApiError::not_found("Bot not found"))?;
     if owner_id != auth.id && !auth.is_root {
         return Err(ApiError::forbidden(
             "Only the bot owner can delete this bot",
         ));
     }
-    let direct_prefix = format!("bot:{bot_id}:%");
-    let affected: Vec<(Uuid, Uuid)> = sqlx::query_as(
-        "SELECT c.id, cm.user_id FROM chats c
-         JOIN chat_members cm ON cm.chat_id = c.id
-         WHERE c.direct_key LIKE $1",
-    )
-    .bind(&direct_prefix)
-    .fetch_all(&state.db)
-    .await
-    .unwrap_or_default();
-    let _ = sqlx::query("DELETE FROM chats WHERE direct_key LIKE $1")
-        .bind(&direct_prefix)
-        .execute(&state.db)
-        .await;
-    sqlx::query("DELETE FROM bots WHERE id = $1")
-        .bind(bot_id)
-        .execute(&state.db)
-        .await?;
-    for (chat_id, user_id) in affected {
-        state
-            .ws
-            .broadcast_to(
-                &[user_id],
-                "chat.preferences",
-                serde_json::json!({"chat_ids": [chat_id], "action": "delete"}),
-            )
-            .await;
-    }
-    if let Some(key) = avatar_key {
-        let _ = state.storage.delete(&key).await;
-    }
+    let mut tx = state.db.begin().await?;
+    let removed = remove_bot(&mut tx, bot_id).await?;
+    tx.commit().await?;
+    notify_removed(&state, removed).await;
     Ok(Json(serde_json::json!({ "status": "deleted" })))
 }
 
@@ -761,6 +781,13 @@ fn find_box_close(src: &str, from: usize) -> Option<(usize, usize, bool)> {
     None
 }
 
+pub(super) fn quote_preview(text: &str) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    plain_push_preview(text, "").chars().take(240).collect()
+}
+
 pub(super) fn plain_push_preview(body: &str, title: &str) -> String {
     let raw = if !body.trim().is_empty() {
         body
@@ -850,7 +877,8 @@ async fn store_bot_file(
 ) -> ApiResult<serde_json::Value> {
     let file_id = Uuid::now_v7();
     let storage_key = format!("files/{file_id}");
-    state.storage.put(&storage_key, &upload.bytes).await?;
+    let size = upload.bytes.len();
+    state.storage.put_owned(&storage_key, upload.bytes).await?;
 
     let expires_at = if state.config.file_ttl_days > 0 {
         Some(Utc::now() + Duration::days(state.config.file_ttl_days as i64))
@@ -858,7 +886,7 @@ async fn store_bot_file(
         None
     };
 
-    sqlx::query(
+    let result=sqlx::query(
         "INSERT INTO files (id, uploader_id, uploader_bot_id, chat_id, storage_key, filename, content_type, size_bytes, expires_at)
          VALUES ($1, NULL, $2, $3, $4, $5, $6, $7, $8)",
     )
@@ -868,16 +896,20 @@ async fn store_bot_file(
     .bind(&storage_key)
     .bind(&upload.filename)
     .bind(&upload.content_type)
-    .bind(upload.bytes.len() as i64)
+    .bind(size as i64)
     .bind(expires_at)
     .execute(&state.db)
-    .await?;
+    .await;
+    if let Err(e) = result {
+        let _ = state.storage.delete(&storage_key).await;
+        return Err(e.into());
+    }
 
     Ok(serde_json::json!({
         "id": file_id,
         "filename": upload.filename,
         "content_type": upload.content_type,
-        "size_bytes": upload.bytes.len(),
+        "size_bytes": size,
         "url": format!("/api/v1/files/{file_id}"),
     }))
 }
@@ -1047,16 +1079,7 @@ async fn parse_multipart_webhook(
                 if field.file_name().is_some() {
                     let filename = sanitize_filename(field.file_name().unwrap_or("image.bin"));
                     let content_type = field.content_type().map(str::to_owned);
-                    let data = field
-                        .bytes()
-                        .await
-                        .map_err(|e| ApiError::file_rejected(format!("Upload read failed: {e}")))?;
-                    if data.len() > max_bytes {
-                        return Err(ApiError::file_rejected(format!(
-                            "File exceeds MAX_FILE_SIZE_MB ({} MB)",
-                            state.config.max_file_size_mb
-                        )));
-                    }
+                    let data = super::users::bounded_field(field, max_bytes).await?;
                     let ct = content_type.unwrap_or_else(|| {
                         mime_guess::from_path(&filename)
                             .first_or_octet_stream()
@@ -1065,7 +1088,7 @@ async fn parse_multipart_webhook(
                     image_upload = Some(PendingUpload {
                         filename,
                         content_type: ct,
-                        bytes: data.to_vec(),
+                        bytes: data,
                     });
                 } else {
                     let text = field
@@ -1084,16 +1107,7 @@ async fn parse_multipart_webhook(
                 if field.file_name().is_some() {
                     let filename = sanitize_filename(field.file_name().unwrap_or("upload.bin"));
                     let content_type = field.content_type().map(str::to_owned);
-                    let data = field
-                        .bytes()
-                        .await
-                        .map_err(|e| ApiError::file_rejected(format!("Upload read failed: {e}")))?;
-                    if data.len() > max_bytes {
-                        return Err(ApiError::file_rejected(format!(
-                            "File exceeds MAX_FILE_SIZE_MB ({} MB)",
-                            state.config.max_file_size_mb
-                        )));
-                    }
+                    let data = super::users::bounded_field(field, max_bytes).await?;
                     let ct = content_type.unwrap_or_else(|| {
                         mime_guess::from_path(&filename)
                             .first_or_octet_stream()
@@ -1102,7 +1116,7 @@ async fn parse_multipart_webhook(
                     attachment_uploads.push(PendingUpload {
                         filename,
                         content_type: ct,
-                        bytes: data.to_vec(),
+                        bytes: data,
                     });
                 } else {
                     let text = field
@@ -1150,6 +1164,7 @@ async fn inbound_bot_webhook(
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.to_ascii_lowercase().starts_with("multipart/form-data"));
 
+    let _slot = is_multipart.then(super::users::upload_slot).transpose()?;
     let (req, attachment_uploads, image_upload) = if is_multipart {
         let multipart = Multipart::from_request(request, &state)
             .await
@@ -1216,22 +1231,18 @@ async fn inbound_bot_webhook(
 
     let mut quote_json: Option<serde_json::Value> = None;
     if let Some(target_reply) = req.reply {
-        let qrow: Option<(
-            Option<String>,
-            Option<String>,
-            String,
-            serde_json::Value,
-        )> = sqlx::query_as(
-            "SELECT COALESCE(u.display_name, b.name, 'System'), m.title, m.body, m.attachments
+        let qrow: Option<(Option<String>, Option<String>, String, serde_json::Value)> =
+            sqlx::query_as(
+                "SELECT COALESCE(u.display_name, b.name, 'System'), m.title, m.body, m.attachments
              FROM messages m
              LEFT JOIN users u ON u.id = m.sender_user_id
              LEFT JOIN bots b ON b.id = m.sender_bot_id
              WHERE m.id = $1 AND m.chat_id = $2 AND m.call_history IS NULL",
-        )
-        .bind(target_reply)
-        .bind(target_chat_id)
-        .fetch_optional(&state.db)
-        .await?;
+            )
+            .bind(target_reply)
+            .bind(target_chat_id)
+            .fetch_optional(&state.db)
+            .await?;
         let (qname, qtitle, qbody, qatt) =
             qrow.ok_or_else(|| ApiError::not_found("Original reply target not found"))?;
         let qtext = if let Some(t) = qtitle.filter(|s| !s.trim().is_empty()) {
@@ -1250,7 +1261,7 @@ async fn inbound_bot_webhook(
         };
         quote_json = Some(serde_json::json!({
             "name": qname.unwrap_or_else(|| "System".to_owned()),
-            "text": qtext.chars().take(240).collect::<String>(),
+            "text": quote_preview(&qtext),
         }));
     }
 
@@ -1260,9 +1271,7 @@ async fn inbound_bot_webhook(
     let image_file = match image_upload {
         Some(upload) => {
             let stored = store_bot_file(&state, bot.id, target_chat_id, upload).await?;
-            stored["id"]
-                .as_str()
-                .and_then(|s| Uuid::parse_str(s).ok())
+            stored["id"].as_str().and_then(|s| Uuid::parse_str(s).ok())
         }
         None => req.image_file,
     };
@@ -1300,6 +1309,9 @@ async fn inbound_bot_webhook(
         "chat_id": target_chat_id,
         "sender_user_id": null,
         "sender_bot_id": bot.id,
+        "priority":priority,
+        "collapse":collapse,
+        "bypass_mute":priority=="critical" && bot.critical_push,
         "sender_name": bot.name,
         "title": title,
         "body": body,
@@ -1319,8 +1331,8 @@ async fn inbound_bot_webhook(
     let members = chat_member_ids(&state.db, target_chat_id).await?;
     super::chat_actions::broadcast_message(&state, &members, "message.created", ws_payload).await?;
 
-    let push_sent = priority != "silent" && !members.is_empty();
-    if push_sent {
+    let push_queued = priority != "silent" && !members.is_empty();
+    if push_queued {
         let push = state.push.clone();
         let db = state.db.clone();
         let push_title = format!("{}: {title}", bot.name);
@@ -1361,7 +1373,8 @@ async fn inbound_bot_webhook(
         "buttons": buttons_json,
         "reply": req.reply,
         "created_at": now,
-        "push_sent": push_sent,
+        "push_queued": push_queued,
+        "push_sent": if push_queued { None } else { Some(false) },
     })))
 }
 
@@ -1403,6 +1416,10 @@ mod tests {
 
     #[test]
     fn plain_push_preview_strips_markdown_and_falls_back_to_title() {
+        assert_eq!(
+            quote_preview(&format!("[box]{}[/hide]", "secret".repeat(90))),
+            "Hidden"
+        );
         assert_eq!(
             plain_push_preview("**Hello** `world`", "Title"),
             "Hello world"

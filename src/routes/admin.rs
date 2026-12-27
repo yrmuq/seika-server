@@ -239,10 +239,14 @@ async fn update_user(
     Path(user_id): Path<Uuid>,
     Json(req): Json<AdminUpdateUserRequest>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let target: Option<(bool,)> = sqlx::query_as("SELECT is_root FROM users WHERE id = $1")
-        .bind(user_id)
-        .fetch_optional(&state.db)
-        .await?;
+    let mut tx = state.db.begin().await?;
+    let revoke =
+        req.new_password.is_some() || req.reset_totp == Some(true) || req.is_disabled == Some(true);
+    let target: Option<(bool,)> =
+        sqlx::query_as("SELECT is_root FROM users WHERE id = $1 FOR UPDATE")
+            .bind(user_id)
+            .fetch_optional(&mut *tx)
+            .await?;
     let (is_root,) = target.ok_or_else(|| ApiError::not_found("User not found"))?;
 
     if let Some(disabled) = req.is_disabled {
@@ -252,14 +256,8 @@ async fn update_user(
         sqlx::query("UPDATE users SET is_disabled = $1 WHERE id = $2")
             .bind(disabled)
             .bind(user_id)
-            .execute(&state.db)
+            .execute(&mut *tx)
             .await?;
-        if disabled {
-            sqlx::query("UPDATE refresh_sessions SET revoked_at = NOW() WHERE user_id = $1")
-                .bind(user_id)
-                .execute(&state.db)
-                .await?;
-        }
     }
 
     if req.reset_totp == Some(true) {
@@ -267,7 +265,7 @@ async fn update_user(
         sqlx::query("UPDATE users SET totp_secret = $1, totp_verified = FALSE WHERE id = $2")
             .bind(&secret)
             .bind(user_id)
-            .execute(&state.db)
+            .execute(&mut *tx)
             .await?;
     }
 
@@ -277,10 +275,17 @@ async fn update_user(
         sqlx::query("UPDATE users SET password_hash = $1 WHERE id = $2")
             .bind(&hash)
             .bind(user_id)
-            .execute(&state.db)
+            .execute(&mut *tx)
             .await?;
     }
 
+    if revoke {
+        super::auth::revoke_sessions(&mut tx, user_id).await?;
+    }
+    tx.commit().await?;
+    if revoke {
+        state.ws.disconnect(user_id);
+    }
     record_audit(
         &state.db,
         Some(root.id),
@@ -302,18 +307,44 @@ async fn delete_user(
     RootUser(root): RootUser,
     Path(user_id): Path<Uuid>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let target: Option<(bool,)> = sqlx::query_as("SELECT is_root FROM users WHERE id = $1")
-        .bind(user_id)
-        .fetch_optional(&state.db)
-        .await?;
+    let mut tx = state.db.begin().await?;
+    let target: Option<(bool,)> =
+        sqlx::query_as("SELECT is_root FROM users WHERE id = $1 FOR UPDATE")
+            .bind(user_id)
+            .fetch_optional(&mut *tx)
+            .await?;
     let (is_root,) = target.ok_or_else(|| ApiError::not_found("User not found"))?;
     if is_root {
         return Err(ApiError::forbidden("Cannot delete the root account"));
     }
-    sqlx::query("DELETE FROM users WHERE id = $1")
+    if sqlx::query("SELECT id FROM chats WHERE owner_id=$1 AND governance_mode='owner' LIMIT 1")
         .bind(user_id)
-        .execute(&state.db)
+        .fetch_optional(&mut *tx)
+        .await?
+        .is_some()
+    {
+        return Err(ApiError::invalid_governance(
+            "Transfer or delete owned groups before deleting this account",
+        ));
+    }
+    let ids: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM bots WHERE owner_id=$1 ORDER BY id FOR UPDATE")
+            .bind(user_id)
+            .fetch_all(&mut *tx)
+            .await?;
+    let mut removed = Vec::new();
+    for id in ids {
+        removed.push(super::bots::remove_bot(&mut tx, id).await?);
+    }
+    sqlx::query("DELETE FROM users WHERE id = $1 FOR UPDATE")
+        .bind(user_id)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
+    state.ws.disconnect(user_id);
+    for bot in removed {
+        super::bots::notify_removed(&state, bot).await;
+    }
     record_audit(
         &state.db,
         Some(root.id),
@@ -477,10 +508,9 @@ async fn delete_chat(
     RootUser(root): RootUser,
     Path(chat_id): Path<Uuid>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    sqlx::query("DELETE FROM chats WHERE id = $1")
-        .bind(chat_id)
-        .execute(&state.db)
-        .await?;
+    let mut tx = state.db.begin().await?;
+    super::chats::delete_locked(&mut tx, chat_id).await?;
+    tx.commit().await?;
     record_audit(
         &state.db,
         Some(root.id),
@@ -524,10 +554,10 @@ async fn delete_bot(
     RootUser(root): RootUser,
     Path(bot_id): Path<Uuid>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    sqlx::query("DELETE FROM bots WHERE id = $1")
-        .bind(bot_id)
-        .execute(&state.db)
-        .await?;
+    let mut tx = state.db.begin().await?;
+    let removed = super::bots::remove_bot(&mut tx, bot_id).await?;
+    tx.commit().await?;
+    super::bots::notify_removed(&state, removed).await;
     record_audit(
         &state.db,
         Some(root.id),
@@ -554,7 +584,7 @@ async fn list_audit(
         chrono::DateTime<Utc>,
     )> = sqlx::query_as(
         "SELECT id, actor_id, action, target_type, target_id, details, created_at
-         FROM audit_logs ORDER BY created_at DESC LIMIT 100",
+         FROM audit_logs WHERE action<>'message.accepted' ORDER BY created_at DESC LIMIT 100",
     )
     .fetch_all(&state.db)
     .await?;

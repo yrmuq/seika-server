@@ -138,6 +138,7 @@ async fn register(
             .await?;
     }
 
+    let sid = begin_challenge(&mut tx, user_id).await?;
     tx.commit().await?;
 
     record_audit(
@@ -153,6 +154,7 @@ async fn register(
     let challenge_token = mint_jwt(
         &state.config.jwt_secret,
         user_id,
+        sid,
         false,
         false,
         "challenge",
@@ -187,6 +189,19 @@ struct LoginUserRow {
     totp_verified: bool,
 }
 
+async fn begin_challenge(tx: &mut sqlx::PgConnection, user: Uuid) -> ApiResult<Uuid> {
+    let id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO refresh_sessions(id,user_id,token_hash,expires_at)
+        VALUES($1,$2,'challenge:'||$1::uuid::text,NOW()+interval '10 minutes')",
+    )
+    .bind(id)
+    .bind(user)
+    .execute(tx)
+    .await?;
+    Ok(id)
+}
+
 async fn login(
     State(state): State<AppState>,
     Json(req): Json<LoginRequest>,
@@ -218,9 +233,16 @@ async fn login(
     }
 
     state.guard.clear_failures(&key);
+    let mut tx = state.db.begin().await?;
+    sqlx::query("SELECT id FROM users WHERE id=$1 AND password_hash=$2 AND NOT is_disabled AND totp_secret=$3 FOR SHARE")
+        .bind(user.id).bind(&user.password_hash).bind(&user.totp_secret).fetch_optional(&mut *tx).await?
+        .ok_or_else(||ApiError::invalid_token("Account changed during login"))?;
+    let sid = begin_challenge(&mut tx, user.id).await?;
+    tx.commit().await?;
     let challenge_token = mint_jwt(
         &state.config.jwt_secret,
         user.id,
+        sid,
         user.is_root,
         false,
         "challenge",
@@ -289,12 +311,13 @@ async fn verify_totp(
     let lock_key = format!("totp:{user_id}");
     state.guard.check_not_locked(&lock_key)?;
 
+    let mut tx = state.db.begin().await?;
     let user: TotpUserRow = sqlx::query_as(
         "SELECT id, username, display_name, gender, avatar_key, is_root, is_disabled, totp_secret, totp_verified
-         FROM users WHERE id = $1",
+         FROM users WHERE id = $1 FOR UPDATE",
     )
     .bind(user_id)
-    .fetch_optional(&state.db)
+    .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(|| ApiError::invalid_token("Account no longer exists"))?;
 
@@ -311,12 +334,12 @@ async fn verify_totp(
     if !user.totp_verified {
         sqlx::query("UPDATE users SET totp_verified = TRUE, last_seen_at = NOW() WHERE id = $1")
             .bind(user.id)
-            .execute(&state.db)
+            .execute(&mut *tx)
             .await?;
     } else {
         sqlx::query("UPDATE users SET last_seen_at = NOW() WHERE id = $1")
             .bind(user.id)
-            .execute(&state.db)
+            .execute(&mut *tx)
             .await?;
     }
 
@@ -324,6 +347,7 @@ async fn verify_totp(
     let access_token = mint_jwt(
         &state.config.jwt_secret,
         user.id,
+        claims.sid,
         user.is_root,
         true,
         "access",
@@ -333,15 +357,18 @@ async fn verify_totp(
     let refresh_hash = sha256_hex(&refresh_token);
 
     sqlx::query(
-        "INSERT INTO refresh_sessions (id, user_id, token_hash, expires_at)
-         VALUES ($1, $2, $3, $4)",
+        "UPDATE refresh_sessions SET token_hash=$3,expires_at=$4
+        WHERE id=$1 AND user_id=$2 AND revoked_at IS NULL AND expires_at>clock_timestamp()
+        AND token_hash='challenge:'||id::text RETURNING id",
     )
-    .bind(Uuid::now_v7())
+    .bind(claims.sid)
     .bind(user.id)
     .bind(&refresh_hash)
     .bind(Utc::now() + Duration::days(30))
-    .execute(&state.db)
-    .await?;
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| ApiError::invalid_token("Challenge expired or used"))?;
+    tx.commit().await?;
 
     Ok(Json(AuthTokenResponse {
         access_token,
@@ -382,11 +409,6 @@ async fn refresh(
     let (session_id, user_id) =
         row.ok_or_else(|| ApiError::invalid_token("Refresh token is invalid or expired"))?;
 
-    sqlx::query("UPDATE refresh_sessions SET revoked_at = NOW() WHERE id = $1")
-        .bind(session_id)
-        .execute(&mut *tx)
-        .await?;
-
     let user: TotpUserRow = sqlx::query_as(
         "SELECT id, username, display_name, gender, avatar_key, is_root, is_disabled, totp_secret, totp_verified
          FROM users WHERE id = $1",
@@ -400,10 +422,14 @@ async fn refresh(
         return Err(ApiError::account_locked("Account is disabled"));
     }
 
+    if !user.totp_verified {
+        return Err(ApiError::totp_required());
+    }
     let access_ttl = 3600;
     let access_token = mint_jwt(
         &state.config.jwt_secret,
         user.id,
+        session_id,
         user.is_root,
         true,
         "access",
@@ -413,10 +439,9 @@ async fn refresh(
     let new_hash = sha256_hex(&new_refresh);
 
     sqlx::query(
-        "INSERT INTO refresh_sessions (id, user_id, token_hash, expires_at)
-         VALUES ($1, $2, $3, $4)",
+        "UPDATE refresh_sessions SET token_hash=$3, expires_at=$4 WHERE id=$1 AND user_id=$2",
     )
-    .bind(Uuid::now_v7())
+    .bind(session_id)
     .bind(user.id)
     .bind(&new_hash)
     .bind(Utc::now() + Duration::days(30))
@@ -477,5 +502,19 @@ pub fn validate_password(password: &str) -> ApiResult<()> {
     if password.len() > 256 {
         return Err(ApiError::validation("Password is too long"));
     }
+    Ok(())
+}
+
+pub(super) async fn revoke_sessions(db: &mut sqlx::PgConnection, user_id: Uuid) -> ApiResult<()> {
+    sqlx::query(
+        "UPDATE refresh_sessions SET revoked_at=NOW() WHERE user_id=$1 AND revoked_at IS NULL",
+    )
+    .bind(user_id)
+    .execute(&mut *db)
+    .await?;
+    sqlx::query("DELETE FROM push_devices WHERE user_id=$1")
+        .bind(user_id)
+        .execute(db)
+        .await?;
     Ok(())
 }

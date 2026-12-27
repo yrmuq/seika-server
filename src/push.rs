@@ -219,6 +219,7 @@ impl PushDispatcher {
             if let Some(img) = opts.image_url {
                 data["image_url"] = json!(img);
             }
+            if opts.bypass_mute {data["bypass_mute"]=json!("true");}
             if let Some(k) = opts.collapse {
                 data["collapse"] = json!(k);
             }

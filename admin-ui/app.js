@@ -106,9 +106,17 @@ function setSignedIn(signedIn) {
   document.getElementById("btn-logout").classList.toggle("hidden", !signedIn);
 }
 
+function clearCredentials() {
+  state.challengeToken = "";
+  for (const id of ["login-password", "totp-code", "new-password"]) document.getElementById(id).value = "";
+  document.getElementById("totp-secret-text").textContent = "";
+  document.getElementById("totp-qr-img").removeAttribute("src");
+  document.getElementById("totp-setup-box").classList.add("hidden");
+}
+
 function logout() {
   state.token = "";
-  state.challengeToken = "";
+  clearCredentials();
   sessionStorage.removeItem("seika_admin_token");
   document.getElementById("login-form").classList.remove("hidden");
   document.getElementById("totp-form").classList.add("hidden");
@@ -320,6 +328,7 @@ document.getElementById("login-form").addEventListener("submit", async (e) => {
     method: "POST",
     body: JSON.stringify({ username, password }),
   });
+  clearCredentials();
   state.challengeToken = data.challenge_token;
   document.getElementById("login-form").classList.add("hidden");
   document.getElementById("totp-form").classList.remove("hidden");
@@ -354,6 +363,7 @@ document.getElementById("totp-form").addEventListener("submit", async (e) => {
     showAlert(t(56, { code: "SEIKA-SRV-1009", message: "Root privileges required" }));
     return;
   }
+  clearCredentials();
   state.token = data.access_token;
   sessionStorage.setItem("seika_admin_token", state.token);
   setSignedIn(true);
@@ -437,6 +447,5 @@ langSelect.value = savedLang;
 loadLanguage(savedLang).then(() => {
   if (state.token) {
     setSignedIn(true);
-    refreshActiveTab();
   }
 });

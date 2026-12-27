@@ -2,7 +2,7 @@ use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
 use uuid::Uuid;
 
-use crate::auth::{generate_random_token, generate_totp_secret, hash_password};
+use crate::auth::{generate_totp_secret, hash_password};
 use crate::config::Config;
 
 pub async fn connect_and_migrate(config: &Config) -> Result<PgPool, String> {
@@ -15,24 +15,29 @@ pub async fn connect_and_migrate(config: &Config) -> Result<PgPool, String> {
     let mut migrator = sqlx::migrate!("./migrations");
     migrator.set_ignore_missing(true);
 
-    // Keep already-migrated dev databases working seamlessly after squashing 0003 into 0001.
-    if let Ok(Some((true,))) = sqlx::query_as::<_, (bool,)>(
-        "SELECT EXISTS (
-             SELECT 1 FROM information_schema.tables
-             WHERE table_schema = 'public' AND table_name = '_sqlx_migrations'
-         )",
-    )
-    .fetch_optional(&pool)
-    .await
-    {
-        let _ = sqlx::query("DELETE FROM _sqlx_migrations WHERE version = 3")
-            .execute(&pool)
-            .await;
-        if let Some(m1) = migrator.iter().find(|m| m.version == 1) {
-            let _ = sqlx::query("UPDATE _sqlx_migrations SET checksum = $1 WHERE version = 1")
-                .bind(m1.checksum.as_ref())
-                .execute(&pool)
-                .await;
+    // Accept the known pre-squash schema without rewriting the applied history.
+    let applied: bool = sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations') IS NOT NULL")
+        .fetch_one(&pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    if applied {
+        let legacy:Option<Vec<u8>>=sqlx::query_scalar(
+            "SELECT checksum FROM _sqlx_migrations WHERE version=1 AND success
+             AND encode(checksum,'hex')='bae519958ede8a96891eae2e64aba399431fb2a5237c4504f2ca59e3fa566142593147faa1fc2400f582f926bc28613f'
+             AND EXISTS (SELECT FROM _sqlx_migrations WHERE version=3 AND success
+             AND encode(checksum,'hex')='311f56c6133fc1c6584b587299e1093c711cba4aebdfb7d7409770a8b0b1f5a8c4d0b302887f5644450cd07b71db674d')
+             AND EXISTS (SELECT FROM information_schema.columns WHERE table_schema=current_schema()
+               AND table_name='bots' AND column_name='username' AND is_nullable='NO')
+             AND to_regclass('idx_bots_username_lower') IS NOT NULL"
+        ).fetch_optional(&pool).await.map_err(|e|e.to_string())?;
+        if let Some(checksum) = legacy
+            && let Some(base) = migrator
+                .migrations
+                .to_mut()
+                .iter_mut()
+                .find(|m| m.version == 1)
+        {
+            base.checksum = checksum.into();
         }
     }
 
@@ -56,20 +61,12 @@ async fn bootstrap_root(pool: &PgPool, config: &Config) -> Result<(), String> {
         return Ok(());
     }
 
-    let password = match &config.root_password {
-        Some(p) => p.clone(),
-        None => {
-            let generated = generate_random_token(16);
-            tracing::warn!(
-                username = %config.root_username,
-                generated_password = %generated,
-                "SEIKA_ROOT_PASSWORD was empty; generated one-time bootstrap root password"
-            );
-            generated
-        }
-    };
-
-    let hash = hash_password(&password).map_err(|e| e.message)?;
+    let password = config
+        .root_password
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or("Set SEIKA_ROOT_PASSWORD before the first start")?;
+    let hash = hash_password(password).map_err(|e| e.message)?;
     let totp_secret = generate_totp_secret();
     let id = Uuid::now_v7();
 

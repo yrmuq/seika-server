@@ -26,4 +26,5 @@ docker run --rm --network=none --entrypoint /bin/sh "$IMAGE" -c '
   test -f /app/languages/Russian.ini
 '
 
+bash packaging/image/database.sh "$IMAGE"
 echo "Smoke checks passed."

@@ -66,7 +66,7 @@ services:
       POSTGRES_USER: seika
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
     volumes:
-      - seika_pgdata:/var/lib/postgresql/data
+      - seika_pg18:/var/lib/postgresql
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U seika -d seika"]
       interval: 5s
@@ -147,7 +147,8 @@ services:
 
 volumes:
   seika_storage:
-  seika_pgdata:
+  seika_pg18:
+    name: ${SEIKA_PG_VOLUME:-${COMPOSE_PROJECT_NAME}_seika_pg18}
   seika_redis:
   seika_caddy_data:
   seika_caddy_config:

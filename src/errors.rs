@@ -151,6 +151,10 @@ impl ApiError {
         Self::new(StatusCode::FORBIDDEN, "SEIKA-SRV-4002", msg)
     }
 
+    pub fn call_ended(msg: impl Into<String>) -> Self {
+        Self::new(StatusCode::CONFLICT, "SEIKA-SRV-5004", msg)
+    }
+
     pub fn call_error(msg: impl Into<String>) -> Self {
         Self::new(StatusCode::INTERNAL_SERVER_ERROR, "SEIKA-SRV-5001", msg)
     }

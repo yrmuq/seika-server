@@ -2,6 +2,10 @@
 
 ## Required Behavior
 
+- Reserve optional client UUIDv7 message receipts atomically with the message. Preserve acknowledgements across deletion without exposing cleared content.
+- Bind challenges and access tokens to the refresh session. Rotate its token in place, remove push registrations and end sessions on credential resets.
+- Preserve standalone private uploads. Reclaim unreferenced chat uploads after seven days and schedule deleted chats’ files for retryable removal.
+
 - All database primary keys use UUIDv7 and all file or avatar references store relative storage keys rather than URLs or domains, so changing `SEIKA_DOMAIN` in `.env` never invalidates stored users, chats, files, bots, or TOTP secrets.
 - Every server user and the sole `root` administrator must enroll and verify TOTP (RFC 6238); TOTP secrets are domain-independent so 2FA survives domain changes.
 - Admin routes and the admin web UI bind only to the isolated `ADMIN_BIND_ADDR` listener by default; public subdomain routing is opt-in through `.env` and Caddy.

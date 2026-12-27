@@ -60,6 +60,7 @@ struct ChatRow {
 
 #[derive(sqlx::FromRow)]
 struct MemberRow {
+    chat_id: Uuid,
     user_id: Uuid,
     username: String,
     display_name: String,
@@ -76,6 +77,7 @@ struct MemberRow {
 
 #[derive(sqlx::FromRow)]
 struct ChatBotRow {
+    chat_id: Uuid,
     bot_id: Uuid,
     username: String,
     name: String,
@@ -106,6 +108,7 @@ pub async fn require_membership(db: &sqlx::PgPool, chat_id: Uuid, user_id: Uuid)
 
 #[derive(sqlx::FromRow)]
 struct LastMessageRow {
+    chat_id: Uuid,
     call_history: Option<serde_json::Value>,
     title: Option<String>,
     body: String,
@@ -120,97 +123,118 @@ async fn load_chat_detail(
     chat: ChatRow,
     viewer_id: Option<Uuid>,
 ) -> ApiResult<serde_json::Value> {
+    load_chat_details(state, vec![chat], viewer_id)
+        .await?
+        .pop()
+        .ok_or_else(|| ApiError::not_found("Chat not found"))
+}
+
+async fn load_chat_details(
+    state: &AppState,
+    chats: Vec<ChatRow>,
+    viewer_id: Option<Uuid>,
+) -> ApiResult<Vec<serde_json::Value>> {
+    use std::collections::HashMap;
+    if chats.is_empty() {
+        return Ok(vec![]);
+    }
+    let ids: Vec<Uuid> = chats.iter().map(|row| row.id).collect();
+    let mut members_by_chat: HashMap<Uuid, Vec<MemberRow>> = HashMap::new();
+    let mut bots_by_chat: HashMap<Uuid, Vec<ChatBotRow>> = HashMap::new();
     let members: Vec<MemberRow> = sqlx::query_as(
-        "SELECT cm.user_id, u.username, u.display_name, u.avatar_key, cm.is_founder, cm.joined_at,cm.last_read_at, u.last_seen_at, u.gender, cm.muted_until, cm.manual_unread, cm.cleared_at
-         FROM chat_members cm
-         JOIN users u ON u.id = cm.user_id
-         WHERE cm.chat_id = $1
-         ORDER BY cm.joined_at ASC",
-    )
-    .bind(chat.id)
-    .fetch_all(&state.db)
-    .await?;
-
+        "SELECT cm.chat_id, cm.user_id, u.username, u.display_name, u.avatar_key, cm.is_founder, cm.joined_at,cm.last_read_at, u.last_seen_at, u.gender, cm.muted_until, cm.manual_unread, cm.cleared_at
+         FROM chat_members cm JOIN users u ON u.id = cm.user_id
+         WHERE cm.chat_id = ANY($1) ORDER BY cm.joined_at ASC"
+    ).bind(&ids).fetch_all(&state.db).await?;
+    for m in members {
+        members_by_chat.entry(m.chat_id).or_default().push(m);
+    }
     let bots: Vec<ChatBotRow> = sqlx::query_as(
-        "SELECT cb.bot_id, b.username, b.name, b.avatar_key, b.owner_id
-         FROM chat_bots cb
-         JOIN bots b ON b.id = cb.bot_id
-         WHERE cb.chat_id = $1
-         ORDER BY cb.added_at ASC",
+        "SELECT cb.chat_id, cb.bot_id, b.username, b.name, b.avatar_key, b.owner_id
+         FROM chat_bots cb JOIN bots b ON b.id=cb.bot_id
+         WHERE cb.chat_id=ANY($1) ORDER BY cb.added_at ASC",
     )
-    .bind(chat.id)
+    .bind(&ids)
     .fetch_all(&state.db)
     .await?;
-
-    let active_call: Option<(Uuid,)> =
-        sqlx::query_as("SELECT id FROM calls WHERE chat_id = $1 AND active = TRUE LIMIT 1")
-            .bind(chat.id)
-            .fetch_optional(&state.db)
-            .await?;
-
-    let viewer = members.iter().find(|m| Some(m.user_id) == viewer_id);
-    let cleared_at = viewer.and_then(|m| m.cleared_at);
-    let last_msg: Option<LastMessageRow> = sqlx::query_as(
-        "SELECT title, body, call_history, sender_bot_id, created_at,
-                (jsonb_array_length(attachments) > 0) AS has_attachments,
-                (jsonb_array_length(shares) > 0) AS has_shares
-         FROM messages
-         WHERE chat_id = $1 AND ($2::timestamptz IS NULL OR created_at > $2)
-         ORDER BY id DESC
-         LIMIT 1",
+    for b in bots {
+        bots_by_chat.entry(b.chat_id).or_default().push(b);
+    }
+    let calls: HashMap<Uuid, Uuid> =
+        sqlx::query_as("SELECT chat_id,id FROM calls WHERE chat_id=ANY($1) AND active")
+            .bind(&ids)
+            .fetch_all(&state.db)
+            .await?
+            .into_iter()
+            .collect();
+    let latest:Vec<LastMessageRow> = sqlx::query_as(
+        "SELECT m.chat_id,m.title,m.body,m.call_history,m.sender_bot_id,m.created_at,
+         jsonb_array_length(m.attachments)>0 AS has_attachments, jsonb_array_length(m.shares)>0 AS has_shares
+         FROM unnest($1::uuid[]) AS c(id)
+         LEFT JOIN chat_members viewer ON viewer.chat_id=c.id AND viewer.user_id=$2
+         CROSS JOIN LATERAL (SELECT * FROM messages WHERE chat_id=c.id
+         AND (viewer.cleared_at IS NULL OR created_at>viewer.cleared_at)
+         ORDER BY id DESC LIMIT 1) m"
+    ).bind(&ids).bind(viewer_id).fetch_all(&state.db).await?;
+    let latest: HashMap<_, _> = latest.into_iter().map(|m| (m.chat_id, m)).collect();
+    let unread: HashMap<Uuid, i64> = sqlx::query_as(
+        "SELECT m.chat_id,COUNT(*) FROM messages m
+         JOIN chat_members cm ON cm.chat_id=m.chat_id AND cm.user_id=$2
+         WHERE m.chat_id=ANY($1) AND m.call_history IS NULL AND m.created_at>cm.last_read_at
+         AND (cm.cleared_at IS NULL OR m.created_at>cm.cleared_at)
+         AND m.sender_user_id IS DISTINCT FROM $2 GROUP BY m.chat_id",
     )
-    .bind(chat.id)
-    .bind(cleared_at)
-    .fetch_optional(&state.db)
-    .await?;
-
-    let unread_count: i64 = if let Some(uid) = viewer_id {
-        let row: Option<(i64,)> = sqlx::query_as(
-            "SELECT COUNT(*)::BIGINT
-             FROM messages m
-             JOIN chat_members cm ON cm.chat_id = m.chat_id AND cm.user_id = $2
-             WHERE m.chat_id = $1
-               AND m.call_history IS NULL AND m.created_at > cm.last_read_at
-               AND (cm.cleared_at IS NULL OR m.created_at > cm.cleared_at)
-               AND (m.sender_user_id IS NULL OR m.sender_user_id <> $2)",
-        )
-        .bind(chat.id)
-        .bind(uid)
-        .fetch_optional(&state.db)
-        .await?;
-        row.map(|(c,)| c).unwrap_or(0)
-    } else {
-        0
-    };
-
-    let is_bot_dm = chat.kind == "direct" && !bots.is_empty() && members.len() <= 1;
-    let last_message_preview = last_msg.as_ref().map(|m| {
-        let title_trimmed = m.title.as_deref().map(str::trim).unwrap_or_default();
-        let body_trimmed = m.body.trim();
-        if !title_trimmed.is_empty() {
-            title_trimmed.chars().take(80).collect::<String>()
-        } else if !body_trimmed.is_empty() {
-            body_trimmed.chars().take(80).collect::<String>()
-        } else if m.has_attachments {
-            "[File]".to_string()
-        } else if m.has_shares {
-            "[Card]".to_string()
-        } else {
-            String::new()
+    .bind(&ids)
+    .bind(viewer_id)
+    .fetch_all(&state.db)
+    .await?
+    .into_iter()
+    .collect();
+    let mut out = Vec::with_capacity(chats.len());
+    for chat in chats {
+        let members = members_by_chat.remove(&chat.id).unwrap_or_default();
+        let bots = bots_by_chat.remove(&chat.id).unwrap_or_default();
+        let viewer = members.iter().find(|m| Some(m.user_id) == viewer_id);
+        if viewer_id.is_some() && viewer.is_none() {
+            continue;
         }
-    });
-    let last_message_at = last_msg
-        .as_ref()
-        .map(|m| m.created_at)
-        .unwrap_or(chat.updated_at);
-    let last_message_from_bot = last_msg
-        .as_ref()
-        .map(|m| m.sender_bot_id.is_some())
-        .unwrap_or(false);
+        let cleared_at = viewer.and_then(|m| m.cleared_at);
+        let last_msg = latest.get(&chat.id);
+        let unread_count = unread.get(&chat.id).copied().unwrap_or_default();
+        let is_bot_dm = chat.kind == "direct" && !bots.is_empty() && members.len() <= 1;
+        let last_message_preview = last_msg.as_ref().map(|m| {
+            let title_trimmed = m.title.as_deref().map(str::trim).unwrap_or_default();
+            let body_trimmed = m.body.trim();
+            if !title_trimmed.is_empty() {
+                super::bots::plain_push_preview(title_trimmed, "")
+                    .chars()
+                    .take(80)
+                    .collect::<String>()
+            } else if !body_trimmed.is_empty() {
+                super::bots::plain_push_preview(body_trimmed, "")
+                    .chars()
+                    .take(80)
+                    .collect::<String>()
+            } else if m.has_attachments {
+                "[File]".to_string()
+            } else if m.has_shares {
+                "[Card]".to_string()
+            } else {
+                String::new()
+            }
+        });
+        let last_message_at = last_msg
+            .as_ref()
+            .map(|m| m.created_at)
+            .unwrap_or(chat.updated_at);
+        let last_message_from_bot = last_msg
+            .as_ref()
+            .map(|m| m.sender_bot_id.is_some())
+            .unwrap_or(false);
 
-    let active_cutoff = Utc::now() - Duration::days(state.config.owner_transfer_active_days);
+        let active_cutoff = Utc::now() - Duration::days(state.config.owner_transfer_active_days);
 
-    Ok(serde_json::json!({
+        out.push(serde_json::json!({
         "id": chat.id,
         "kind": chat.kind,
         "name": chat.name,
@@ -218,7 +242,7 @@ async fn load_chat_detail(
         "governance_mode": chat.governance_mode,
         "owner_id": chat.owner_id,
         "is_private": chat.is_private,
-        "active_call_id": active_call.map(|(id,)| id),
+        "active_call_id": calls.get(&chat.id),
         "is_bot_dm": is_bot_dm,
         "unread_count": unread_count,
         "manual_unread": viewer.is_some_and(|m| m.manual_unread),
@@ -249,7 +273,9 @@ async fn load_chat_detail(
             "owner_id": b.owner_id,
             "avatar_url": b.avatar_key.map(|_| format!("/api/v1/bots/{}/avatar", b.bot_id)),
         })).collect::<Vec<_>>(),
-    }))
+    }));
+    }
+    Ok(out)
 }
 
 async fn list_chats(
@@ -277,10 +303,7 @@ async fn list_chats(
     .fetch_all(&state.db)
     .await?;
 
-    let mut out = Vec::with_capacity(rows.len());
-    for chat in rows {
-        out.push(load_chat_detail(&state, chat, Some(auth.id)).await?);
-    }
+    let out = load_chat_details(&state, rows, Some(auth.id)).await?;
     Ok(Json(out))
 }
 
@@ -461,14 +484,20 @@ async fn create_or_get_direct(
     };
     let direct_key = format!("{a}:{b}");
 
+    let mut tx = state.db.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
+        .bind(&direct_key)
+        .execute(&mut *tx)
+        .await?;
     if let Some(existing) = sqlx::query_as::<_, ChatRow>(
         "SELECT id, kind, name, avatar_key, governance_mode, owner_id, is_private, created_at, updated_at
          FROM chats WHERE direct_key = $1",
     )
     .bind(&direct_key)
-    .fetch_optional(&state.db)
+    .fetch_optional(&mut *tx)
     .await?
     {
+        tx.commit().await?;
         restore_chat(&state, auth.id, existing.id).await?;
         return Ok(Json(
             load_chat_detail(&state, existing, Some(auth.id)).await?,
@@ -476,7 +505,6 @@ async fn create_or_get_direct(
     }
 
     let chat_id = Uuid::now_v7();
-    let mut tx = state.db.begin().await?;
     sqlx::query(
         "INSERT INTO chats (id, kind, governance_mode, direct_key)
          VALUES ($1, 'direct', 'direct', $2)",
@@ -534,7 +562,7 @@ async fn create_group(
     Json(req): Json<CreateGroupRequest>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let name = req.name.trim();
-    if name.is_empty() || name.len() > 80 {
+    if name.is_empty() || name.chars().count() > 80 {
         return Err(ApiError::validation("Group name must be 1..80 characters"));
     }
     let gov = req.governance_mode.trim().to_ascii_lowercase();
@@ -761,7 +789,7 @@ async fn update_group(
     let name = match req.name {
         Some(raw) => {
             let trimmed = raw.trim().to_owned();
-            if trimmed.is_empty() || trimmed.len() > 80 {
+            if trimmed.is_empty() || trimmed.chars().count() > 80 {
                 return Err(ApiError::validation("Group name must be 1..80 characters"));
             }
             trimmed
@@ -1049,10 +1077,7 @@ async fn leave_group(
                     "You are the last member; use action 'delete' to close the group",
                 ));
             }
-            sqlx::query("DELETE FROM chats WHERE id = $1")
-                .bind(chat_id)
-                .execute(&mut *tx)
-                .await?;
+            delete_locked(&mut tx, chat_id).await?;
             tx.commit().await?;
             return Ok(Json(serde_json::json!({ "status": "group_deleted" })));
         }
@@ -1159,10 +1184,7 @@ async fn leave_group(
         .fetch_one(&mut *tx)
         .await?;
     if remaining.0 == 0 {
-        sqlx::query("DELETE FROM chats WHERE id = $1")
-            .bind(chat_id)
-            .execute(&mut *tx)
-            .await?;
+        delete_locked(&mut tx, chat_id).await?;
     }
     tx.commit().await?;
 
@@ -1179,6 +1201,7 @@ async fn leave_group(
 
 #[derive(Deserialize)]
 struct MessageQuery {
+    id: Option<Uuid>,
     before: Option<Uuid>,
     #[serde(default = "default_limit")]
     limit: i64,
@@ -1210,6 +1233,17 @@ struct MessageRow {
     updated_at: chrono::DateTime<Utc>,
 }
 
+impl MessageRow {
+    fn redact_quote(mut self) -> Self {
+        if let Some(q) = self.quote.as_mut()
+            && let Some(text) = q["text"].as_str()
+        {
+            q["text"] = serde_json::Value::String(super::bots::quote_preview(text));
+        }
+        self
+    }
+}
+
 async fn list_messages(
     State(state): State<AppState>,
     AuthenticatedUser(auth): AuthenticatedUser,
@@ -1222,12 +1256,17 @@ async fn list_messages(
     let rows: Vec<MessageRow> = sqlx::query_as(include_str!("messages.sql"))
         .bind(chat_id)
         .bind(query.before)
-        .bind(None::<Uuid>)
+        .bind(query.id)
         .bind(limit)
         .bind(auth.id)
         .fetch_all(&state.db)
         .await?;
-    Ok(Json(rows.into_iter().rev().collect()))
+    Ok(Json(
+        rows.into_iter()
+            .rev()
+            .map(MessageRow::redact_quote)
+            .collect(),
+    ))
 }
 
 #[derive(Deserialize, Clone)]
@@ -1247,6 +1286,7 @@ struct MessageBody {
 }
 #[derive(Deserialize)]
 struct SendMessageRequest {
+    client_id: Option<Uuid>,
     #[serde(flatten)]
     message: MessageBody,
     reply: Option<Uuid>,
@@ -1356,7 +1396,45 @@ async fn message_json(
         .bind(None::<Uuid>)
         .fetch_one(db)
         .await?;
-    Ok(serde_json::json!(row))
+    Ok(serde_json::json!(row.redact_quote()))
+}
+
+// Reserve the receipt and message in the same transaction. Retries never publish twice.
+async fn reserve_send(
+    db: &mut sqlx::PgConnection,
+    client: Uuid,
+    author: Uuid,
+    chat: Uuid,
+    message: Uuid,
+) -> ApiResult<Option<Uuid>> {
+    if client.get_version_num() != 7 {
+        return Err(ApiError::validation("client_id must be UUIDv7"));
+    }
+    let created = sqlx::query(
+        "INSERT INTO audit_logs(id,actor_id,action,target_type,target_id,details)
+        VALUES($1,$2,'message.accepted','chat',$3,jsonb_build_object('message_id',$4::uuid))
+        ON CONFLICT(id) DO NOTHING",
+    )
+    .bind(client)
+    .bind(author)
+    .bind(chat.to_string())
+    .bind(message)
+    .execute(&mut *db)
+    .await?;
+    if created.rows_affected() == 1 {
+        return Ok(None);
+    }
+    let existing: Uuid = sqlx::query_scalar(
+        "SELECT (details->>'message_id')::uuid FROM audit_logs
+        WHERE id=$1 AND actor_id=$2 AND action='message.accepted' AND target_id=$3",
+    )
+    .bind(client)
+    .bind(author)
+    .bind(chat.to_string())
+    .fetch_optional(db)
+    .await?
+    .ok_or_else(|| ApiError::validation("client_id already in use"))?;
+    Ok(Some(existing))
 }
 
 async fn send_message(
@@ -1367,13 +1445,29 @@ async fn send_message(
 ) -> ApiResult<Json<serde_json::Value>> {
     require_membership(&state.db, chat_id, auth.id).await?;
     let mut tx = state.db.begin().await?;
+    let msg_id = Uuid::now_v7();
+    if let Some(key) = req.client_id
+        && let Some(id) = reserve_send(&mut tx, key, auth.id, chat_id, msg_id).await?
+    {
+        let row: Option<MessageRow> = sqlx::query_as(include_str!("messages.sql"))
+            .bind(chat_id)
+            .bind(None::<Uuid>)
+            .bind(id)
+            .bind(1_i64)
+            .bind(auth.id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        return Ok(Json(match row {
+            Some(m) => serde_json::json!(m.redact_quote()),
+            None => serde_json::json!({"id":id,"chat_id":chat_id,"removed":true}),
+        }));
+    }
     let (body, attachments, shares) = message_body(&mut tx, chat_id, auth.id, req.message).await?;
     if let Some(target) = req.reply {
         sqlx::query("SELECT id FROM messages WHERE id=$1 AND chat_id=$2 AND call_history IS NULL AND created_at > COALESCE((SELECT cleared_at FROM chat_members WHERE chat_id=$2 AND user_id=$3),'-infinity') FOR KEY SHARE")
             .bind(target).bind(chat_id).bind(auth.id).fetch_optional(&mut *tx).await?
             .ok_or_else(||ApiError::not_found("Original message no longer available"))?;
     }
-    let msg_id = Uuid::now_v7();
     sqlx::query("INSERT INTO messages (id,chat_id,sender_user_id,body,attachments,shares,reply) VALUES ($1,$2,$3,$4,$5,$6,$7)")
         .bind(msg_id).bind(chat_id).bind(auth.id).bind(&body).bind(attachments).bind(shares).bind(req.reply)
         .execute(&mut *tx).await?;
@@ -1386,10 +1480,18 @@ async fn send_message(
         .as_str()
         .unwrap_or_default()
         .to_owned();
+    let members: Vec<Uuid> =
+        sqlx::query_scalar("SELECT user_id FROM chat_members WHERE chat_id=$1")
+            .bind(chat_id)
+            .fetch_all(&mut *tx)
+            .await?;
     tx.commit().await?;
-    let members = chat_member_ids(&state.db, chat_id).await?;
-    super::chat_actions::broadcast_message(&state, &members, "message.created", payload.clone())
-        .await?;
+    if let Err(e) =
+        super::chat_actions::broadcast_message(&state, &members, "message.created", payload.clone())
+            .await
+    {
+        tracing::warn!(id=%msg_id,code=e.code,"Message stored but live update deferred");
+    }
 
     let push_targets: Vec<Uuid> = members.into_iter().filter(|uid| *uid != auth.id).collect();
     if !push_targets.is_empty() {
@@ -1497,4 +1599,57 @@ async fn delete_message(
         .broadcast_to(&members, "message.deleted", payload.clone())
         .await;
     Ok(Json(payload))
+}
+
+pub(super) async fn delete_locked(db: &mut sqlx::PgConnection, chat: Uuid) -> ApiResult<()> {
+    sqlx::query("SELECT id FROM chats WHERE id=$1 FOR UPDATE")
+        .bind(chat)
+        .execute(&mut *db)
+        .await?;
+    sqlx::query("UPDATE files SET expires_at=NOW() WHERE chat_id=$1")
+        .bind(chat)
+        .execute(&mut *db)
+        .await?;
+    sqlx::query("DELETE FROM chats WHERE id=$1")
+        .bind(chat)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL database in DATABASE_URL"]
+    async fn repeated_send_has_one_receipt() {
+        let db = sqlx::PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        sqlx::migrate!("./migrations").run(&db).await.unwrap();
+        let mut tx = db.begin().await.unwrap();
+        let user = Uuid::now_v7();
+        sqlx::query("INSERT INTO users(id,username,display_name,password_hash,totp_secret,gender) VALUES($1,$2,'test','','','other')")
+            .bind(user).bind(user.to_string()).execute(&mut *tx).await.unwrap();
+        let key = Uuid::now_v7();
+        let chat = Uuid::now_v7();
+        let message = Uuid::now_v7();
+        assert_eq!(
+            reserve_send(&mut tx, key, user, chat, message)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            reserve_send(&mut tx, key, user, chat, Uuid::now_v7())
+                .await
+                .unwrap(),
+            Some(message)
+        );
+        assert!(
+            reserve_send(&mut tx, key, user, Uuid::now_v7(), message)
+                .await
+                .is_err()
+        );
+    }
 }

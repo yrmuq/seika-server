@@ -72,9 +72,22 @@ async fn extract_bearer_user(parts: &Parts, state: &AppState) -> Result<AuthUser
     let user_id = Uuid::parse_str(&claims.sub)
         .map_err(|_| ApiError::invalid_token("Malformed user subject"))?;
 
+    let user = check_session(state, user_id, claims.sid).await?;
+    let _=sqlx::query("UPDATE users SET last_seen_at=NOW() WHERE id=$1 AND last_seen_at<NOW()-interval '10 seconds'")
+        .bind(user_id).execute(&state.db).await;
+    Ok(user)
+}
+
+pub async fn check_session(
+    state: &AppState,
+    user_id: Uuid,
+    sid: Uuid,
+) -> Result<AuthUser, ApiError> {
     let row: Option<(bool, bool, bool)> =
-        sqlx::query_as("SELECT is_root, is_disabled, totp_verified FROM users WHERE id = $1")
-            .bind(user_id)
+        sqlx::query_as("SELECT is_root, is_disabled, totp_verified FROM users u
+            JOIN refresh_sessions s ON s.user_id=u.id AND s.id=$2
+            WHERE u.id=$1 AND s.revoked_at IS NULL AND s.expires_at>NOW() AND s.token_hash NOT LIKE 'challenge:%'")
+            .bind(user_id).bind(sid)
             .fetch_optional(&state.db)
             .await?;
 
@@ -86,11 +99,6 @@ async fn extract_bearer_user(parts: &Parts, state: &AppState) -> Result<AuthUser
     if !totp_verified {
         return Err(ApiError::totp_required());
     }
-
-    let _ = sqlx::query("UPDATE users SET last_seen_at = NOW() WHERE id = $1")
-        .bind(user_id)
-        .execute(&state.db)
-        .await;
 
     Ok(AuthUser {
         id: user_id,

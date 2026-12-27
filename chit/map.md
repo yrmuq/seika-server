@@ -9,7 +9,7 @@
 - `src/livekit.rs` — LiveKit JWT access token generator and screen-share quality preset definitions.
 - `src/push.rs` — `PushDispatcher` for ntfy, UnifiedPush and FCM HTTP v1. WebSockets use WsHub (FCM).
 - `src/webhooks.rs` — Link button (`sign`, `url`) and HTTP(S) URL validation for inbound bot messages. `src/routes/bots.rs` issues and rotates bot tokens and handles JSON/multipart inbound posts (with optional inline `attachments` and `image_file` uploads). Migration 0009 revokes legacy credentials and stores the normalized token hash.
-- `src/ws.rs` — Real-time WebSocket hub with optional Redis pub/sub fan-out for multi-instance scaling.
+- `src/ws.rs` — Real-time WebSocket hub with bounded local queues and optional Redis pub/sub fan-out for multi-instance scaling.
 - `src/i18n.rs` — UTF-8 INI catalog loader (`languages/English.ini`, `languages/Russian.ini`) with BOM tolerance and English fallback.
 - `src/routes/` — REST v1 handlers (`health`, `auth`, `users`, `chats`, `votes`, `bots`, `calls`, `admin`).
 - `admin-ui/` — Standalone zero-bundler admin panel HTML/CSS/JS with live i18n and Light/Dark/System themes.
@@ -24,3 +24,4 @@
 - `migrations/0012_bot_features.sql` — historical bot feature migration superseded by 0014.
 - `migrations/0013_bot_full.sql` — historical bot expansion migration superseded by 0014.
 - `migrations/0014_simplify_bot_messages.sql` — renames `messages.content` → `body`, `messages.reply_to` → `reply`, and `bots.allow_critical_push` → `critical_push`; adds top-level `messages.title`, `image_url`, and `image_file` (backfilled from `card`); converts link buttons to `{ sign, url }`; removes `card`, `external_id`, `metadata`, `expires_at`, `chats.topic`, `bots.recent_errors`, outbound webhook columns, and `bot_webhook_deliveries`.
+- `packaging/image/database.sh` and `session.py` test a disposable PostgreSQL cluster, persistence after replacement, the running image and session invalidation.

@@ -87,7 +87,9 @@ async fn load_vote_detail(state: &AppState, vote: VoteRow) -> ApiResult<serde_js
         "SELECT o.id, o.proposed_by, o.label, o.value_text, o.value_avatar_key,
                 COUNT(b.user_id) AS votes
          FROM group_vote_options o
+         JOIN group_votes v ON v.id=o.vote_id
          LEFT JOIN group_vote_ballots b ON b.option_id = o.id
+            AND (v.status<>'open' OR EXISTS(SELECT FROM chat_members cm WHERE cm.chat_id=v.chat_id AND cm.user_id=b.user_id AND cm.joined_at<=b.cast_at))
          WHERE o.vote_id = $1
          GROUP BY o.id
          ORDER BY o.created_at ASC",
@@ -100,8 +102,9 @@ async fn load_vote_detail(state: &AppState, vote: VoteRow) -> ApiResult<serde_js
         "SELECT
             COALESCE(SUM(CASE WHEN approve = TRUE THEN 1 ELSE 0 END), 0),
             COALESCE(SUM(CASE WHEN approve = FALSE THEN 1 ELSE 0 END), 0)
-         FROM group_vote_ballots
-         WHERE vote_id = $1",
+         FROM group_vote_ballots b JOIN group_votes v ON v.id=b.vote_id
+         WHERE b.vote_id=$1 AND (v.status<>'open' OR EXISTS(SELECT FROM chat_members cm
+            WHERE cm.chat_id=v.chat_id AND cm.user_id=b.user_id AND cm.joined_at<=b.cast_at))",
     )
     .bind(vote.id)
     .fetch_one(&state.db)
@@ -246,7 +249,7 @@ async fn create_vote(
         }
         "change_name" => {
             let name = req.initial_name.as_deref().map(str::trim).unwrap_or("");
-            if name.is_empty() || name.len() > 80 {
+            if name.is_empty() || name.chars().count() > 80 {
                 return Err(ApiError::vote_invalid(
                     "initial_name (1..80 chars) is required for change_name vote",
                 ));
@@ -341,6 +344,19 @@ struct AddTextOptionRequest {
     value_text: String,
 }
 
+async fn lock_open_vote(db: &mut sqlx::PgConnection, id: Uuid, user: Uuid) -> ApiResult<()> {
+    let expires:Option<chrono::DateTime<Utc>>=sqlx::query_scalar(
+        "SELECT v.expires_at FROM group_votes v JOIN chat_members cm ON cm.chat_id=v.chat_id AND cm.user_id=$2
+         WHERE v.id=$1 AND v.status='open' FOR UPDATE OF v FOR SHARE OF cm")
+        .bind(id).bind(user).fetch_optional(&mut *db).await?;
+    if expires.is_none_or(|t| t <= Utc::now()) {
+        return Err(ApiError::vote_invalid(
+            "Vote is already closed or membership ended",
+        ));
+    }
+    Ok(())
+}
+
 async fn add_text_option(
     State(state): State<AppState>,
     AuthenticatedUser(auth): AuthenticatedUser,
@@ -358,20 +374,22 @@ async fn add_text_option(
     .ok_or_else(|| ApiError::not_found("Vote not found"))?;
 
     require_membership(&state.db, vote.chat_id, auth.id).await?;
-    if vote.status != "open" || vote.kind != "change_name" {
+    if vote.status != "open" || vote.expires_at <= Utc::now() || vote.kind != "change_name" {
         return Err(ApiError::vote_invalid(
             "Options can only be added to an open change_name vote",
         ));
     }
 
     let text = req.value_text.trim();
-    if text.is_empty() || text.len() > 80 {
+    if text.is_empty() || text.chars().count() > 80 {
         return Err(ApiError::vote_invalid(
             "Option name must be 1..80 characters",
         ));
     }
 
     let opt_id = Uuid::now_v7();
+    let mut tx = state.db.begin().await?;
+    lock_open_vote(&mut tx, vote_id, auth.id).await?;
     sqlx::query(
         "INSERT INTO group_vote_options (id, vote_id, proposed_by, label, value_text)
          VALUES ($1, $2, $3, $4, $4)",
@@ -380,7 +398,7 @@ async fn add_text_option(
     .bind(vote_id)
     .bind(auth.id)
     .bind(text)
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await?;
 
     // Automatically vote for own submitted option
@@ -392,9 +410,10 @@ async fn add_text_option(
     .bind(vote_id)
     .bind(auth.id)
     .bind(opt_id)
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await?;
 
+    tx.commit().await?;
     let detail = load_vote_detail(&state, vote).await?;
     let members = chat_member_ids(
         &state.db,
@@ -428,7 +447,7 @@ async fn add_avatar_option(
     .ok_or_else(|| ApiError::not_found("Vote not found"))?;
 
     require_membership(&state.db, vote.chat_id, auth.id).await?;
-    if vote.status != "open" || vote.kind != "change_avatar" {
+    if vote.status != "open" || vote.expires_at <= Utc::now() || vote.kind != "change_avatar" {
         return Err(ApiError::vote_invalid(
             "Avatar options can only be uploaded to an open change_avatar vote",
         ));
@@ -439,6 +458,8 @@ async fn add_avatar_option(
     let key = format!("avatars/vote-{vote_id}-{opt_id}.img");
     state.storage.put(&key, &bytes).await?;
 
+    let mut tx = state.db.begin().await?;
+    lock_open_vote(&mut tx, vote_id, auth.id).await?;
     sqlx::query(
         "INSERT INTO group_vote_options (id, vote_id, proposed_by, label, value_avatar_key)
          VALUES ($1, $2, $3, $4, $5)",
@@ -448,7 +469,7 @@ async fn add_avatar_option(
     .bind(auth.id)
     .bind(format!("Avatar proposal {opt_id}"))
     .bind(&key)
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await?;
 
     sqlx::query(
@@ -459,10 +480,11 @@ async fn add_avatar_option(
     .bind(vote_id)
     .bind(auth.id)
     .bind(opt_id)
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await?;
 
     let chat_id = vote.chat_id;
+    tx.commit().await?;
     let detail = load_vote_detail(&state, vote).await?;
     let members = chat_member_ids(&state.db, chat_id).await?;
     state
@@ -499,6 +521,8 @@ async fn cast_ballot(
         return Err(ApiError::vote_invalid("Vote is already closed"));
     }
 
+    let mut tx = state.db.begin().await?;
+    lock_open_vote(&mut tx, vote_id, auth.id).await?;
     if matches!(vote.kind.as_str(), "change_name" | "change_avatar") {
         let opt_id = req
             .option_id
@@ -507,7 +531,7 @@ async fn cast_ballot(
             sqlx::query_as("SELECT id FROM group_vote_options WHERE id = $1 AND vote_id = $2")
                 .bind(opt_id)
                 .bind(vote_id)
-                .fetch_optional(&state.db)
+                .fetch_optional(&mut *tx)
                 .await?;
         if exists.is_none() {
             return Err(ApiError::vote_invalid(
@@ -522,7 +546,7 @@ async fn cast_ballot(
         .bind(vote_id)
         .bind(auth.id)
         .bind(opt_id)
-        .execute(&state.db)
+        .execute(&mut *tx)
         .await?;
     } else {
         let approve = req
@@ -536,8 +560,11 @@ async fn cast_ballot(
         .bind(vote_id)
         .bind(auth.id)
         .bind(approve)
-        .execute(&state.db)
+        .execute(&mut *tx)
         .await?;
+    }
+    tx.commit().await?;
+    if !matches!(vote.kind.as_str(), "change_name" | "change_avatar") {
         let _ = try_resolve_binary_vote(&state, vote_id).await?;
     }
 
@@ -575,6 +602,10 @@ async fn try_resolve_binary_vote(state: &AppState, vote_id: Uuid) -> ApiResult<b
         return Ok(false);
     };
 
+    sqlx::query("SELECT id FROM chats WHERE id=$1 FOR UPDATE")
+        .bind(vote.chat_id)
+        .execute(&mut *tx)
+        .await?;
     let (total_members,): (i64,) =
         sqlx::query_as("SELECT COUNT(*) FROM chat_members WHERE chat_id = $1")
             .bind(vote.chat_id)
@@ -584,7 +615,9 @@ async fn try_resolve_binary_vote(state: &AppState, vote_id: Uuid) -> ApiResult<b
         "SELECT
             COALESCE(SUM(CASE WHEN approve = TRUE THEN 1 ELSE 0 END), 0),
             COALESCE(SUM(CASE WHEN approve = FALSE THEN 1 ELSE 0 END), 0)
-         FROM group_vote_ballots WHERE vote_id = $1",
+         FROM group_vote_ballots b JOIN group_votes v ON v.id=b.vote_id
+         JOIN chat_members cm ON cm.chat_id=v.chat_id AND cm.user_id=b.user_id AND cm.joined_at<=b.cast_at
+         WHERE b.vote_id=$1",
     )
     .bind(vote_id)
     .fetch_one(&mut *tx)
@@ -611,6 +644,18 @@ async fn try_resolve_binary_vote(state: &AppState, vote_id: Uuid) -> ApiResult<b
             .execute(&mut *tx)
             .await?;
             tx.commit().await?;
+            if vote.kind == "remove_member"
+                && let Some(uid) = vote.target_user_id
+            {
+                state
+                    .ws
+                    .broadcast_to(
+                        &[uid],
+                        "chat.preferences",
+                        serde_json::json!({"chat_ids":[vote.chat_id],"action":"delete"}),
+                    )
+                    .await;
+            }
             if let Ok(members) = chat_member_ids(&state.db, vote.chat_id).await {
                 state
                     .ws
@@ -704,86 +749,73 @@ pub async fn finalize_expired_votes(state: &AppState) {
     };
 
     for vote in expired {
-        if matches!(vote.kind.as_str(), "change_name" | "change_avatar") {
-            let winner: Option<(Uuid, Option<String>, Option<String>, i64)> = sqlx::query_as(
-                "SELECT o.id, o.value_text, o.value_avatar_key, COUNT(b.user_id) AS cnt
-                 FROM group_vote_options o
-                 LEFT JOIN group_vote_ballots b ON b.option_id = o.id
-                 WHERE o.vote_id = $1
-                 GROUP BY o.id
-                 ORDER BY cnt DESC, o.created_at ASC
-                 LIMIT 1",
-            )
-            .bind(vote.id)
-            .fetch_optional(&state.db)
-            .await
-            .ok()
-            .flatten();
-
-            if let Some((win_id, win_text, win_avatar, cnt)) = winner {
-                if cnt > 0 {
-                    if vote.kind == "change_name" {
-                        if let Some(name) = win_text {
-                            let _ = sqlx::query(
-                                "UPDATE chats SET name = $1, updated_at = NOW() WHERE id = $2",
-                            )
-                            .bind(&name)
-                            .bind(vote.chat_id)
-                            .execute(&state.db)
-                            .await;
-                        }
-                    } else if vote.kind == "change_avatar" {
-                        if let Some(key) = win_avatar {
-                            let _ = sqlx::query(
-                                "UPDATE chats SET avatar_key = $1, updated_at = NOW() WHERE id = $2",
-                            )
-                            .bind(&key)
-                            .bind(vote.chat_id)
-                            .execute(&state.db)
-                            .await;
-                        }
-                    }
-                    let _ = sqlx::query(
-                        "UPDATE group_votes SET status = 'passed', winning_option_id = $1, resolved_at = NOW() WHERE id = $2",
-                    )
-                    .bind(win_id)
-                    .bind(vote.id)
-                    .execute(&state.db)
-                    .await;
-                } else {
-                    let _ = sqlx::query(
-                        "UPDATE group_votes SET status = 'expired', resolved_at = NOW() WHERE id = $1",
-                    )
-                    .bind(vote.id)
-                    .execute(&state.db)
-                    .await;
+        match finalize_one(&state.db, &vote).await {
+            Ok(true) => {
+                if let Ok(members) = chat_member_ids(&state.db, vote.chat_id).await {
+                    state
+                        .ws
+                        .broadcast_to(
+                            &members,
+                            "vote.resolved",
+                            serde_json::json!({"vote_id":vote.id,"chat_id":vote.chat_id}),
+                        )
+                        .await;
                 }
-            } else {
-                let _ = sqlx::query(
-                    "UPDATE group_votes SET status = 'expired', resolved_at = NOW() WHERE id = $1",
-                )
-                .bind(vote.id)
-                .execute(&state.db)
-                .await;
             }
-        } else {
-            let _ = sqlx::query(
-                "UPDATE group_votes SET status = 'expired', resolved_at = NOW() WHERE id = $1 AND status = 'open'",
-            )
-            .bind(vote.id)
-            .execute(&state.db)
-            .await;
-        }
-
-        if let Ok(members) = chat_member_ids(&state.db, vote.chat_id).await {
-            state
-                .ws
-                .broadcast_to(
-                    &members,
-                    "vote.resolved",
-                    serde_json::json!({ "vote_id": vote.id, "chat_id": vote.chat_id }),
-                )
-                .await;
+            Err(e) => tracing::warn!(id=%vote.id,code=e.code,"Vote resolution will be retried"),
+            Ok(false) => {}
         }
     }
+}
+
+async fn finalize_one(db: &sqlx::PgPool, vote: &VoteRow) -> ApiResult<bool> {
+    let mut tx = db.begin().await?;
+    if sqlx::query("SELECT id FROM group_votes WHERE id=$1 AND status='open' AND expires_at<=NOW() FOR UPDATE SKIP LOCKED")
+        .bind(vote.id).fetch_optional(&mut *tx).await?.is_none(){return Ok(false)}
+    sqlx::query("SELECT id FROM chats WHERE id=$1 FOR UPDATE")
+        .bind(vote.chat_id)
+        .execute(&mut *tx)
+        .await?;
+    let mut winning = None;
+    if matches!(vote.kind.as_str(), "change_name" | "change_avatar") {
+        let winner:Option<(Uuid,Option<String>,Option<String>)>=sqlx::query_as(
+            "SELECT o.id,o.value_text,o.value_avatar_key FROM group_vote_options o
+             JOIN group_vote_ballots b ON b.option_id=o.id AND b.vote_id=o.vote_id
+             JOIN chat_members cm ON cm.chat_id=$2 AND cm.user_id=b.user_id AND cm.joined_at<=b.cast_at
+             WHERE o.vote_id=$1 GROUP BY o.id ORDER BY COUNT(*) DESC,o.created_at,o.id LIMIT 1")
+            .bind(vote.id).bind(vote.chat_id).fetch_optional(&mut *tx).await?;
+        if let Some((id, text, avatar)) = winner {
+            let (query, value) = if vote.kind == "change_name" {
+                (
+                    "UPDATE chats SET name=$1,updated_at=NOW() WHERE id=$2 RETURNING id",
+                    text,
+                )
+            } else {
+                (
+                    "UPDATE chats SET avatar_key=$1,updated_at=NOW() WHERE id=$2 RETURNING id",
+                    avatar,
+                )
+            };
+            sqlx::query(query)
+                .bind(value.ok_or_else(|| ApiError::vote_invalid("Missing option value"))?)
+                .bind(vote.chat_id)
+                .fetch_one(&mut *tx)
+                .await?;
+            winning = Some(id);
+        }
+    }
+    sqlx::query(
+        "UPDATE group_votes SET status=$2,winning_option_id=$3,resolved_at=NOW() WHERE id=$1",
+    )
+    .bind(vote.id)
+    .bind(if winning.is_some() {
+        "passed"
+    } else {
+        "expired"
+    })
+    .bind(winning)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(true)
 }

@@ -125,7 +125,7 @@ async fn start_or_join_call(
     .await?;
 
     if query.call.is_some() && existing.as_ref().map(|c| c.id) != query.call {
-        return Err(ApiError::call_error("Call is no longer active"));
+        return Err(ApiError::call_ended("Call is no longer active"));
     }
     let (call, newly_started) = match existing {
         Some(c) => (c, false),
@@ -162,7 +162,7 @@ async fn start_or_join_call(
     if let Some(expected) = query.call
         && (newly_started || expected != call.id)
     {
-        return Err(ApiError::call_error("Call already ended"));
+        return Err(ApiError::call_ended("Call already ended"));
     }
     sqlx::query("UPDATE call_connections SET disconnected_at=clock_timestamp() WHERE call_id=$1 AND user_id=$2 AND disconnected_at IS NULL").bind(call.id).bind(auth.id).execute(&mut *tx).await?;
     sqlx::query(
@@ -292,7 +292,7 @@ async fn connected(
     lock_chat(&mut tx, chat).await?;
     let call:Uuid=sqlx::query_scalar("UPDATE call_participants p SET last_ping=clock_timestamp() FROM calls c
         WHERE c.id=p.call_id AND c.active AND c.chat_id=$1 AND p.user_id=$2 AND p.connection_id=$3 AND p.left_at IS NULL RETURNING c.id")
-        .bind(chat).bind(auth.id).bind(q.connection).fetch_optional(&mut *tx).await?.ok_or_else(||ApiError::call_error("Connection no longer active"))?;
+        .bind(chat).bind(auth.id).bind(q.connection).fetch_optional(&mut *tx).await?.ok_or_else(||ApiError::call_ended("Connection no longer active"))?;
     let joined=sqlx::query("INSERT INTO call_connections(id,call_id,user_id) VALUES ($1,$2,$3) ON CONFLICT(id) DO NOTHING")
         .bind(q.connection).bind(call).bind(auth.id).execute(&mut *tx).await?;
     let message = if joined.rows_affected() > 0 {

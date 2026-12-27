@@ -21,6 +21,7 @@ type HmacSha1 = Hmac<Sha1>;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Claims {
+    pub sid: Uuid,
     pub sub: String,
     pub is_root: bool,
     pub totp_verified: bool,
@@ -133,6 +134,7 @@ pub fn verify_totp_at(secret: &str, code: &str, unix_secs: u64) -> bool {
 pub fn mint_jwt(
     secret: &str,
     user_id: Uuid,
+    sid: Uuid,
     is_root: bool,
     totp_verified: bool,
     kind: &str,
@@ -142,6 +144,7 @@ pub fn mint_jwt(
     let exp = (now + ChronoDuration::seconds(ttl_seconds)).timestamp() as usize;
     let claims = Claims {
         sub: user_id.to_string(),
+        sid,
         is_root,
         totp_verified,
         kind: kind.to_string(),
@@ -172,7 +175,7 @@ pub struct SecurityGuard {
     lockout_attempts: u32,
     lockout_duration: Duration,
     requests: DashMap<String, (Instant, u32)>,
-    failures: DashMap<String, (u32, Option<Instant>)>,
+    failures: DashMap<String, (u32, Option<Instant>, Instant)>,
 }
 
 impl SecurityGuard {
@@ -188,6 +191,9 @@ impl SecurityGuard {
 
     pub fn check_rate(&self, key: &str) -> ApiResult<()> {
         let now = Instant::now();
+        if self.requests.len() >= 65536 && !self.requests.contains_key(key) {
+            return Err(ApiError::rate_limited());
+        }
         let mut entry = self.requests.entry(key.to_string()).or_insert((now, 0));
         if now.duration_since(entry.0) >= Duration::from_secs(60) {
             entry.0 = now;
@@ -201,6 +207,9 @@ impl SecurityGuard {
     }
 
     pub fn check_not_locked(&self, account_key: &str) -> ApiResult<()> {
+        if self.failures.len() >= 65536 && !self.failures.contains_key(account_key) {
+            return Err(ApiError::rate_limited());
+        }
         if let Some(entry) = self.failures.get(account_key) {
             if let Some(until) = entry.1 {
                 if Instant::now() < until {
@@ -214,14 +223,32 @@ impl SecurityGuard {
     }
 
     pub fn record_failure(&self, account_key: &str) {
-        let mut entry = self
-            .failures
-            .entry(account_key.to_string())
-            .or_insert((0, None));
+        let mut entry =
+            self.failures
+                .entry(account_key.to_string())
+                .or_insert((0, None, Instant::now()));
+        let now = Instant::now();
+        if entry.1.is_some_and(|until| now >= until)
+            || now.duration_since(entry.2) >= self.lockout_duration
+        {
+            *entry = (0, None, now);
+        }
+        entry.2 = now;
         entry.0 += 1;
         if entry.0 >= self.lockout_attempts {
             entry.1 = Some(Instant::now() + self.lockout_duration);
         }
+    }
+
+    pub fn prune(&self) {
+        let now = Instant::now();
+        self.requests
+            .retain(|_, (since, _)| now.duration_since(*since) < Duration::from_secs(60));
+        self.failures.retain(|_, (_, until, seen)| {
+            until.map_or(now.duration_since(*seen) < self.lockout_duration, |t| {
+                t > now
+            })
+        });
     }
 
     pub fn clear_failures(&self, account_key: &str) {

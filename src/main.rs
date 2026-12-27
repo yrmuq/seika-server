@@ -97,10 +97,18 @@ async fn main() {
     let worker_state = state.clone();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(30));
+        let mut sweep = tokio::time::interval(Duration::from_secs(3600));
         loop {
-            tick.tick().await;
+            tokio::select! {
+                _=tick.tick()=>{},
+                _=sweep.tick()=>{
+                    if let Err(e)=sweep_unused(&worker_state.db).await{tracing::warn!(error=%e,"Cleanup deferred");}
+                    continue;
+                }
+            }
             routes::votes::finalize_expired_votes(&worker_state).await;
             routes::calls::finalize_idle_solo_calls(&worker_state).await;
+            worker_state.guard.prune();
             cleanup_expired_files(&worker_state).await;
         }
     });
@@ -134,9 +142,34 @@ async fn main() {
     }
 }
 
+async fn sweep_unused(db: &sqlx::PgPool) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "DELETE FROM refresh_sessions WHERE expires_at<NOW() OR revoked_at<NOW()-interval '1 day'",
+    )
+    .execute(db)
+    .await?;
+    let mut tx = db.begin().await?;
+    let ids:Vec<uuid::Uuid>=sqlx::query_scalar(
+        "WITH used AS MATERIALIZED (
+            SELECT image_file AS id FROM messages WHERE image_file IS NOT NULL
+            UNION SELECT (a->>'id')::uuid FROM messages m CROSS JOIN LATERAL jsonb_array_elements(m.attachments) a
+         )
+         SELECT f.id FROM files f WHERE f.chat_id IS NOT NULL AND f.created_at<NOW()-interval '7 days'
+         AND (f.expires_at IS NULL OR f.expires_at>NOW())
+         AND NOT EXISTS (SELECT FROM used WHERE id=f.id)
+         LIMIT 500 FOR UPDATE SKIP LOCKED").fetch_all(&mut *tx).await?;
+    if !ids.is_empty() {
+        sqlx::query("UPDATE files f SET expires_at=NOW() WHERE f.id=ANY($1)
+             AND NOT EXISTS (SELECT FROM messages m WHERE m.chat_id=f.chat_id
+               AND (m.image_file=f.id OR m.attachments @> jsonb_build_array(jsonb_build_object('id', f.id))))")
+             .bind(ids).execute(&mut *tx).await?;
+    }
+    tx.commit().await
+}
+
 async fn cleanup_expired_files(state: &AppState) {
     let rows: Vec<(uuid::Uuid, String)> = match sqlx::query_as(
-        "SELECT id, storage_key FROM files WHERE expires_at IS NOT NULL AND expires_at <= NOW() LIMIT 100",
+        "SELECT id, storage_key FROM files WHERE expires_at IS NOT NULL AND expires_at <= NOW() ORDER BY expires_at LIMIT 100",
     )
     .fetch_all(&state.db)
     .await
@@ -146,7 +179,14 @@ async fn cleanup_expired_files(state: &AppState) {
     };
 
     for (id, key) in rows {
-        let _ = state.storage.delete(&key).await;
+        if let Err(e) = state.storage.delete(&key).await {
+            tracing::warn!(%id,code=e.code,"File deletion will be retried");
+            let _ = sqlx::query("UPDATE files SET expires_at=clock_timestamp() WHERE id=$1")
+                .bind(id)
+                .execute(&state.db)
+                .await;
+            continue;
+        }
         let _ = sqlx::query("DELETE FROM files WHERE id = $1")
             .bind(id)
             .execute(&state.db)
