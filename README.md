@@ -36,6 +36,7 @@ Chat uploads that remain unreferenced for seven days are removed. Deleting a cha
 - **High-FPS Calls & Screen Sharing:** LiveKit SFU with AV1, H.265/HEVC, H.264, VP9, high-bitrate stereo Opus, ephemeral LiveKit E2EE call keys, and four screen-share presets (`low`, `medium`, `high`, `original`).
 - **Domain-Agnostic Storage:** Zero domain names persisted in PostgreSQL; switching `SEIKA_DOMAIN` preserves users, chats, bots, files, and TOTP secrets.
 - **Built-in Security:** Mandatory RFC 6238 TOTP for every user and the `root` administrator, Argon2id password hashing, sliding-window rate limiting, login lockout, audit log, and an isolated admin listener bound locally by default.
+- **Server Overview:** View account, chat, bot, invite and call counts alongside server settings. The 7-day and 14-day charts use up to the latest 100 audit records.
 - **Three Registration Policies:** Switch `REGISTRATION_MODE` in `.env` between `open`, one-time admin `invite`, or `disabled` (admin-only creation).
 - **Direct Chats & Two Group Governance Modes:** Creator-managed (`owner`) groups with active-successor transfer or conversion on exit, and egalitarian (`communist`) groups where member/bot changes require >50% of all members and name/avatar changes run open-proposal plurality votes.
 - **Interactive Webhook Bots:** User-owned bots with custom names/avatars, [one token per bot for inbound API requests](docs/protocol.md#bot-tokens), Markdown messages with `[spoiler]` and `[box]`/`[/hide]` tags, top-level `title`, optional images, attachments, and link buttons.
@@ -196,6 +197,7 @@ Licensed under [GNU GPLv3](LICENSE).
 
 | Component | Upstream | License | Integration Details |
 |---|---|---|---|
+| Manrope | [googlefonts/manrope](https://github.com/googlefonts/manrope) | OFL-1.1 | Local typeface for the administration panel. |
 | LiveKit Server | [livekit/livekit](https://github.com/livekit/livekit) | Apache-2.0 | WebRTC SFU container for voice, video, and high-FPS screen sharing. |
 | Axum | [tokio-rs/axum](https://github.com/tokio-rs/axum) | MIT | Async HTTP and WebSocket server framework. |
 | SQLx | [launchbadge/sqlx](https://github.com/launchbadge/sqlx) | MIT / Apache-2.0 | Async PostgreSQL driver and migration runner. |

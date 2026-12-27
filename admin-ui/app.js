@@ -2,6 +2,8 @@ const state = {
   token: sessionStorage.getItem("seika_admin_token") || "",
   challengeToken: "",
   activeTab: "overview",
+  revision: 0,
+  logs: null,
   en: {},
   current: {},
 };
@@ -38,7 +40,16 @@ function t(id, vars = {}) {
   return text;
 }
 
+function labelControl(el) {
+  const text = t(el.dataset.label || el.dataset.placeholder);
+  if (!text) return;
+  el.setAttribute("aria-label", text);
+  if (el.dataset.placeholder) el.placeholder = text;
+  else if (el.tagName !== "NAV") el.title = text;
+}
+
 function applyTranslations() {
+  for (const el of document.querySelectorAll("[data-label],[data-placeholder]")) labelControl(el);
   document.title = t(1) || "Seika Admin";
   for (const el of document.querySelectorAll("[data-i18n]")) {
     const id = Number(el.dataset.i18n);
@@ -64,7 +75,10 @@ async function loadLanguage(choice) {
     document.documentElement.lang = "en";
   }
   applyTranslations();
-  if (state.token) await refreshActiveTab();
+  if (state.token) {
+    setSignedIn(true);
+    await refreshActiveTab();
+  }
 }
 
 function applyTheme(theme) {
@@ -83,24 +97,44 @@ function showAlert(msg) {
   box.classList.remove("hidden");
 }
 
+class RequestError extends Error {}
+
+function handle(action) {
+  return async (event) => {
+    try {
+      await action(event);
+    } catch (error) {
+      if (!(error instanceof RequestError)) throw error;
+    }
+  };
+}
+
 async function api(path, options = {}) {
   const headers = { "Content-Type": "application/json", ...(options.headers || {}) };
   if (state.token) headers["Authorization"] = `Bearer ${state.token}`;
-  const res = await fetch(path, { ...options, headers });
+  const token = state.token;
+  let res;
+  try {
+    res = await fetch(path, { ...options, headers });
+  } catch (error) {
+    if (token === state.token) showAlert(t(90));
+    throw new RequestError(t(90), { cause: error });
+  }
   const data = await res.json().catch(() => ({}));
+  if (token !== state.token) throw new RequestError();
   if (!res.ok) {
     if (res.status === 401 && state.token) {
       logout();
     }
     const errText = t(56, { code: data.code || res.status, message: data.message || res.statusText });
     showAlert(errText);
-    throw new Error(errText);
+    throw new RequestError(errText);
   }
-  showAlert("");
   return data;
 }
 
 function setSignedIn(signedIn) {
+  document.body.classList.toggle("signed-in", signedIn);
   document.getElementById("login-view").classList.toggle("hidden", signedIn);
   document.getElementById("dashboard-view").classList.toggle("hidden", !signedIn);
   document.getElementById("btn-logout").classList.toggle("hidden", !signedIn);
@@ -116,6 +150,16 @@ function clearCredentials() {
 
 function logout() {
   state.token = "";
+  state.revision++;
+  state.logs = null;
+  showAlert("");
+  showTab("overview");
+  byId("server-domain").classList.add("hidden");
+  byId("new-invite-box").classList.add("hidden");
+  for (const id of ["new-invite-code", "server-domain", "overview-grid", "server-info", "calls", "accounts", "events", "activity"]) {
+    byId(id).replaceChildren();
+  }
+  for (const tbody of document.querySelectorAll("tbody")) tbody.replaceChildren();
   clearCredentials();
   sessionStorage.removeItem("seika_admin_token");
   document.getElementById("login-form").classList.remove("hidden");
@@ -123,37 +167,232 @@ function logout() {
   setSignedIn(false);
 }
 
-async function renderOverview() {
-  const data = await api("/admin/api/v1/overview");
-  const grid = document.getElementById("overview-grid");
-  const cards = [
-    [t(58), data.version],
-    [t(22), data.domain],
-    [t(23), data.registration_mode],
-    [t(24), `${data.max_file_size_mb} MB`],
-    [t(25), data.file_ttl_days === 0 ? t(42) : `${data.file_ttl_days} ${t(60)}`],
-    [t(57), (data.push_modes || []).join(", ")],
-    [t(12), data.counts.users],
-    [t(14), data.counts.chats],
-    [t(15), data.counts.bots],
-    [t(26), data.counts.active_calls],
-    [t(27), data.counts.open_invites],
-  ];
-  grid.innerHTML = "";
-  for (const [label, value] of cards) {
-    const div = document.createElement("div");
-    div.className = "stat-card";
-    div.innerHTML = `<div class="stat-label"></div><div class="stat-value"></div>`;
-    div.querySelector(".stat-label").textContent = label;
-    div.querySelector(".stat-value").textContent = String(value);
-    grid.appendChild(div);
+const byId = (id) => document.getElementById(id);
+const paths = {
+  overview: "M3 3h7v8H3zM14 3h7v5h-7zM3 15h7v6H3zM14 12h7v9h-7z",
+  users: "M15 20v-1a5 5 0 0 0-5-5H7a5 5 0 0 0-5 5v1M12 7a3.5 3.5 0 1 1-7 0 3.5 3.5 0 0 1 7 0M16 4a3.5 3.5 0 0 1 0 7m2 3a5 5 0 0 1 4 5v1",
+  invites: "M2 5h20v4a3 3 0 0 0 0 6v4H2v-4a3 3 0 0 0 0-6zM14 5v2m0 4v2m0 4v2",
+  chats: "M3 3h13v11H8l-5 4zM10 17v1h6l5 3V8h-2",
+  bots: "M7 6h10q3 0 3 3v8q0 3-3 3H7q-3 0-3-3V9q0-3 3-3M12 2v4M2 11v4m20-4v4M9 11v2m6-2v2m-5 3h4",
+  audit: "M3 11a9 9 0 1 1 2 7M3 5v6h6m3-4v6l4 2",
+  menu: "M3 6h18M3 12h18M3 18h18",
+  language: "M21.5 12a9.5 9.5 0 1 1-19 0 9.5 9.5 0 0 1 19 0M2.5 12h19M12 2.5c-5.5 5-5.5 14 0 19 5.5-5 5.5-14 0-19",
+  theme: "M21 13A9 9 0 1 1 11 3a8 8 0 0 0 10 10Z",
+  logout: "M10 4H4v16h6M9 12h12m-5-5 5 5-5 5",
+  shield: "M12 2c2 2 6 3.5 8 4v6q0 7-8 10-8-3-8-10V6c2-.5 6-2 8-4ZM8.5 12l2 2 5-5",
+  refresh: "M3 10a9 9 0 0 1 17-2m0-5v5h-5m6 6a9 9 0 0 1-17 2m0 5v-5h5",
+  plus: "M5 12h14M12 5v14",
+  server: "M3 3h18v7H3zM3 14h18v7H3zM7 6.5h1M7 17.5h1",
+  right: "M5 12h14m-6-6 6 6-6 6",
+  phone: "M6 3H4Q1 3 3 9q3 9 12 12 6 2 6-1v-3q0-1-2-2l-3-1-2 2q-4-2-6-6l2-2-1-3Q8 3 6 3Z",
+};
+
+function node(tag, name = "", text) {
+  const el = document.createElement(tag);
+  if (name) el.className = name;
+  if (text != null) el.textContent = text;
+  return el;
+}
+
+function svg(tag, attrs) {
+  const el = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+  return el;
+}
+
+function icon(name) {
+  const el = svg("svg", { viewBox: "0 0 24 24", class: "icon", "aria-hidden": true });
+  el.append(svg("path", { d: paths[name] }));
+  return el;
+}
+
+function initials(user) {
+  const label = user.display_name || user.username;
+  const chars = label.trim().split(/\s+/).slice(0, 2).map((w) => Array.from(w)[0]).join("");
+  return node("span", "avatar", chars.toLocaleUpperCase());
+}
+
+function stat(section, label, value, users) {
+  const card = node("button", "stat " + section);
+  card.dataset.go = section;
+  const caption = node("span", "stat-label");
+  caption.append(icon(section), t(section === "invites" ? 13 : label));
+  if (section === "invites") {
+    card.title = t(label);
+    card.setAttribute("aria-label", t(label) + " · " + value);
   }
+  const figure = node("span", "figure");
+  figure.append(node("strong", "", value));
+  if (section === "users" && users?.length) {
+    const stack = node("span", "stack");
+    stack.setAttribute("aria-hidden", "true");
+    stack.append(...users.slice(0, 3).map(initials));
+    figure.append(stack);
+  } else {
+    figure.append(icon("right"));
+  }
+  card.append(caption, figure);
+  return card;
+}
+
+function renderServer(data) {
+  byId("server-domain").textContent = data.domain;
+  byId("server-domain").classList.remove("hidden");
+  const mode = { open: 80, invite: 81, disabled: 82 }[data.registration_mode];
+  const info = [
+    [58, data.version],
+    [105, mode ? t(mode) : data.registration_mode],
+    [107, `${data.max_file_size_mb} ${t(96)}`],
+    [104, data.file_ttl_days ? `${data.file_ttl_days} ${t(109)}` : t(42)],
+    [106, data.push_modes?.join(", ") || "—"],
+  ];
+  byId("server-info").replaceChildren(...info.map(([label, value]) => {
+    const line = node("div");
+    line.append(node("dt", "", t(label)), node("dd", "", value));
+    return line;
+  }));
+  byId("calls").textContent = data.counts.active_calls;
+}
+
+const actions = {
+  "admin.user.create": 83, "admin.user.update": 84, "admin.user.delete": 85,
+  "admin.invite.create": 86, "admin.invite.delete": 87,
+  "admin.chat.delete": 88, "admin.bot.delete": 89,
+};
+
+function formatDate(raw, options) {
+  return new Date(raw).toLocaleString(document.documentElement.lang, options);
+}
+
+function recent(target, entries, draw) {
+  const el = byId(target);
+  el.replaceChildren();
+  if (!entries?.length) {
+    el.append(node("p", "empty", t(entries ? 75 : 101)));
+    return;
+  }
+  for (const entry of entries.slice(0, 5)) {
+    const row = node("div", "entry");
+    draw(entry, row);
+    el.append(row);
+  }
+}
+
+function eventRow(event, row) {
+  const type = { user: "users", chat: "chats", bot: "bots", invite: "invites" }[event.target_type] || "audit";
+  const mark = node("span", "avatar " + type);
+  mark.append(icon(type));
+  const label = node("span", "summary");
+  label.append(node("b", "", t(actions[event.action]) || event.action));
+  label.append(node("small", "", event.target_id || event.target_type));
+  const time = formatDate(event.created_at, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+  row.append(mark, label, node("time", "", time));
+}
+
+function userRow(user, row) {
+  const name = node("span", "summary");
+  name.append(node("b", "", user.display_name || user.username), node("small", "", "@" + user.username));
+  row.append(initials(user), name);
+  if (user.is_disabled) row.append(node("small", "disabled", t(53)));
+}
+
+// The audit endpoint provides the latest 100 events. Earlier dates may be incomplete.
+function drawActivity() {
+  const panel = byId("activity");
+  const logs = state.logs;
+  if (!logs) {
+    panel.replaceChildren(node("p", "empty", t(101)));
+    return;
+  }
+  const days = Number(byId("period").value);
+  const today = new Date();
+  const dates = Array.from({ length: days }, (_, i) =>
+    new Date(today.getFullYear(), today.getMonth(), today.getDate() - days + 1 + i));
+  const hits = new Map(dates.map((date) => [date.toDateString(), 0]));
+  for (const log of logs) {
+    const key = new Date(log.created_at).toDateString();
+    if (hits.has(key)) hits.set(key, hits.get(key) + 1);
+  }
+  const count = Array.from(hits.values());
+  const cap = Math.max(4, Math.ceil(Math.max(...count) / 4) * 4);
+  const total = node("p", "total");
+  const sum = count.reduce((a, b) => a + b, 0);
+  const form = new Intl.PluralRules(document.documentElement.lang).select(sum);
+  total.append(node("strong", "", sum), t({ one: 98, few: 108 }[form] || 73));
+  const chart = node("div", "chart");
+  chart.style.setProperty("--step", (100 / (days - 1)) + "%");
+  const axis = node("div", "ticks");
+  for (let i = 4; i >= 0; i--) {
+    axis.append(node("span", "", i * cap / 4));
+  }
+  const points = count.map((x, i) => [i * 600 / (days - 1), 150 - (150 * x / cap)]);
+  const graph = svg("svg", { viewBox: "0 0 600 150", preserveAspectRatio: "none", "aria-hidden": true });
+  const fade = svg("linearGradient", { id: "fade", x2: "0%", y2: "100%" });
+  fade.append(svg("stop", { offset: 0, "stop-color": "currentColor", "stop-opacity": .21 }),
+    svg("stop", { offset: 1, "stop-color": "currentColor", "stop-opacity": 0 }));
+  let path = "M" + points[0].join(" ");
+  for (let i = 1; i < days; i++) {
+    const [x, y] = points[i];
+    const [prev, h] = points[i - 1];
+    const mid = (x + prev) / 2;
+    path += ` C${mid} ${h} ${mid} ${y} ${x} ${y}`;
+  }
+  graph.append(fade, svg("path", { d: path + " V150 H0 Z", fill: "url(#fade)" }),
+    svg("path", { d: path, fill: "none", stroke: "currentColor", "stroke-width": 2.5, "vector-effect": "non-scaling-stroke" }));
+  chart.append(axis, graph);
+  dates.forEach((date, i) => {
+    const label = formatDate(date, { day: "numeric", month: "short" });
+    const text = label + " · " + count[i];
+    const mark = node("span", "point");
+    mark.style.left = (i * 100 / (days - 1)) + "%";
+    mark.style.setProperty("--y", (100 * count[i] / cap) + "%");
+    mark.tabIndex = 0;
+    mark.setAttribute("aria-label", text);
+    const tick = days === 7 ? formatDate(date, { weekday: "short" }) : date.getDate();
+    mark.append(node("span", "date", tick), node("span", "tip", text));
+    chart.append(mark);
+  });
+  panel.replaceChildren(total, chart);
+  if (logs.length === 100) panel.append(node("small", "hint", t(74)));
+}
+
+async function renderOverview() {
+  const token = state.token;
+  const revision = ++state.revision;
+  const data = await api("/admin/api/v1/overview");
+  if (revision !== state.revision || token !== state.token) return;
+  const { users, chats, bots, open_invites } = data.counts;
+  renderServer(data);
+  const accounts = stat("users", 12, users);
+  byId("overview-grid").replaceChildren(accounts, stat("chats", 14, chats),
+    stat("bots", 15, bots), stat("invites", 27, open_invites));
+  const [audit, people] = await Promise.allSettled([
+    api("/admin/api/v1/audit"), api("/admin/api/v1/users"),
+  ]);
+  if (revision !== state.revision || token !== state.token) return;
+  state.logs = audit.value;
+  drawActivity();
+  recent("events", state.logs, eventRow);
+  recent("accounts", people.value, userRow);
+  if (people.value?.length) accounts.replaceWith(stat("users", 12, users, people.value));
+}
+
+
+function prepareTable(name, entries) {
+  const table = byId(name + "-table");
+  const body = table.tBodies[0];
+  body.replaceChildren();
+  if (!entries.length) {
+    const cell = node("td", "empty", t(75));
+    cell.colSpan = table.tHead.rows[0].cells.length;
+    body.insertRow().append(cell);
+  }
+  return body;
 }
 
 async function renderUsers() {
   const users = await api("/admin/api/v1/users");
-  const tbody = document.querySelector("#users-table tbody");
-  tbody.innerHTML = "";
+  const tbody = prepareTable("users", users);
   for (const u of users) {
     const tr = document.createElement("tr");
     const actions = document.createElement("td");
@@ -163,47 +402,42 @@ async function renderUsers() {
       const btnToggle = document.createElement("button");
       btnToggle.className = "btn secondary small";
       btnToggle.textContent = u.is_disabled ? t(34) : t(33);
-      btnToggle.onclick = async () => {
+      btnToggle.onclick = handle(async () => {
         await api(`/admin/api/v1/users/${u.id}`, {
           method: "PATCH",
           body: JSON.stringify({ is_disabled: !u.is_disabled }),
         });
         await renderUsers();
-      };
+      });
       actions.appendChild(btnToggle);
 
       const btnReset = document.createElement("button");
       btnReset.className = "btn secondary small";
       btnReset.textContent = t(35);
-      btnReset.onclick = async () => {
+      btnReset.onclick = handle(async () => {
         await api(`/admin/api/v1/users/${u.id}`, {
           method: "PATCH",
           body: JSON.stringify({ reset_totp: true }),
         });
         await renderUsers();
-      };
+      });
       actions.appendChild(btnReset);
 
       const btnDel = document.createElement("button");
       btnDel.className = "btn danger small";
       btnDel.textContent = t(36);
-      btnDel.onclick = async () => {
+      btnDel.onclick = handle(async () => {
         await api(`/admin/api/v1/users/${u.id}`, { method: "DELETE" });
         await renderUsers();
-      };
+      });
       actions.appendChild(btnDel);
     }
 
-    for (const text of [
-      u.username,
-      u.display_name,
-      u.is_root ? "root" : "member",
-      u.is_disabled ? t(53) : t(52),
-    ]) {
-      const td = document.createElement("td");
-      td.textContent = text;
-      tr.appendChild(td);
-    }
+    const user = node("div", "identity");
+    user.append(initials(u), node("b", "", u.username));
+    tr.insertCell().append(user);
+    tr.append(node("td", "", u.display_name), node("td", "", u.is_root ? t(93) : t(78)));
+    tr.insertCell().append(node("span", u.is_disabled ? "disabled" : "enabled", u.is_disabled ? t(53) : t(52)));
     tr.appendChild(actions);
     tbody.appendChild(tr);
   }
@@ -211,24 +445,22 @@ async function renderUsers() {
 
 async function renderInvites() {
   const invites = await api("/admin/api/v1/invites");
-  const tbody = document.querySelector("#invites-table tbody");
-  tbody.innerHTML = "";
+  const tbody = prepareTable("invites", invites);
   for (const inv of invites) {
     const tr = document.createElement("tr");
-    const status = inv.used_at ? t(54) : t(55);
-    for (const text of [inv.code_preview, status, new Date(inv.created_at).toLocaleString()]) {
-      const td = document.createElement("td");
-      td.textContent = text;
-      tr.appendChild(td);
-    }
+    const expired = inv.expires_at && new Date(inv.expires_at) <= new Date();
+    const status = inv.used_at ? 54 : expired ? 79 : 55;
+    tr.append(node("td", "", inv.code_preview));
+    tr.insertCell().append(node("span", status === 55 ? "enabled" : "disabled", t(status)));
+    tr.append(node("td", "", formatDate(inv.created_at)));
     const tdAct = document.createElement("td");
     const btn = document.createElement("button");
     btn.className = "btn danger small";
     btn.textContent = t(37);
-    btn.onclick = async () => {
+    btn.onclick = handle(async () => {
       await api(`/admin/api/v1/invites/${inv.id}`, { method: "DELETE" });
       await renderInvites();
-    };
+    });
     tdAct.appendChild(btn);
     tr.appendChild(tdAct);
     tbody.appendChild(tr);
@@ -237,11 +469,11 @@ async function renderInvites() {
 
 async function renderChats() {
   const chats = await api("/admin/api/v1/chats");
-  const tbody = document.querySelector("#chats-table tbody");
-  tbody.innerHTML = "";
+  const tbody = prepareTable("chats", chats);
   for (const c of chats) {
     const tr = document.createElement("tr");
-    for (const text of [c.name || c.id, c.governance_mode, String(c.member_count)]) {
+    const mode = { owner: t(94), communist: t(95) }[c.governance_mode];
+    for (const text of [c.name || c.id, mode || c.governance_mode, String(c.member_count)]) {
       const td = document.createElement("td");
       td.textContent = text;
       tr.appendChild(td);
@@ -250,10 +482,10 @@ async function renderChats() {
     const btn = document.createElement("button");
     btn.className = "btn danger small";
     btn.textContent = t(36);
-    btn.onclick = async () => {
+    btn.onclick = handle(async () => {
       await api(`/admin/api/v1/chats/${c.id}`, { method: "DELETE" });
       await renderChats();
-    };
+    });
     tdAct.appendChild(btn);
     tr.appendChild(tdAct);
     tbody.appendChild(tr);
@@ -262,14 +494,13 @@ async function renderChats() {
 
 async function renderBots() {
   const bots = await api("/admin/api/v1/bots");
-  const tbody = document.querySelector("#bots-table tbody");
-  tbody.innerHTML = "";
+  const tbody = prepareTable("bots", bots);
   for (const b of bots) {
     const tr = document.createElement("tr");
     for (const text of [
       b.name,
       b.username || "—",
-      new Date(b.created_at).toLocaleString(),
+      formatDate(b.created_at),
     ]) {
       const td = document.createElement("td");
       td.textContent = text;
@@ -279,10 +510,10 @@ async function renderBots() {
     const btn = document.createElement("button");
     btn.className = "btn danger small";
     btn.textContent = t(36);
-    btn.onclick = async () => {
+    btn.onclick = handle(async () => {
       await api(`/admin/api/v1/bots/${b.id}`, { method: "DELETE" });
       await renderBots();
-    };
+    });
     tdAct.appendChild(btn);
     tr.appendChild(tdAct);
     tbody.appendChild(tr);
@@ -291,12 +522,11 @@ async function renderBots() {
 
 async function renderAudit() {
   const logs = await api("/admin/api/v1/audit");
-  const tbody = document.querySelector("#audit-table tbody");
-  tbody.innerHTML = "";
+  const tbody = prepareTable("audit", logs);
   for (const l of logs) {
     const tr = document.createElement("tr");
     for (const text of [
-      new Date(l.created_at).toLocaleString(),
+      formatDate(l.created_at),
       l.action,
       `${l.target_type}:${l.target_id}`,
     ]) {
@@ -317,11 +547,13 @@ async function refreshActiveTab() {
     bots: renderBots,
     audit: renderAudit,
   };
+  showAlert("");
   await loaders[state.activeTab]();
 }
 
-document.getElementById("login-form").addEventListener("submit", async (e) => {
+document.getElementById("login-form").addEventListener("submit", handle(async (e) => {
   e.preventDefault();
+  showAlert("");
   const username = document.getElementById("login-username").value.trim();
   const password = document.getElementById("login-password").value;
   const data = await api("/admin/api/v1/auth/login", {
@@ -332,6 +564,7 @@ document.getElementById("login-form").addEventListener("submit", async (e) => {
   state.challengeToken = data.challenge_token;
   document.getElementById("login-form").classList.add("hidden");
   document.getElementById("totp-form").classList.remove("hidden");
+  byId("totp-code").focus();
   const setupBox = document.getElementById("totp-setup-box");
   const qrWrap = document.getElementById("totp-qr-wrap");
   const qrImg = document.getElementById("totp-qr-img");
@@ -350,17 +583,18 @@ document.getElementById("login-form").addEventListener("submit", async (e) => {
     qrImg.removeAttribute("src");
     qrWrap.classList.add("hidden");
   }
-});
+}));
 
-document.getElementById("totp-form").addEventListener("submit", async (e) => {
+document.getElementById("totp-form").addEventListener("submit", handle(async (e) => {
   e.preventDefault();
+  showAlert("");
   const code = document.getElementById("totp-code").value.trim();
   const data = await api("/admin/api/v1/auth/totp/verify", {
     method: "POST",
     body: JSON.stringify({ challenge_token: state.challengeToken, code }),
   });
   if (!data.user || !data.user.is_root) {
-    showAlert(t(56, { code: "SEIKA-SRV-1009", message: "Root privileges required" }));
+    showAlert(t(56, { code: "SEIKA-SRV-1009", message: t(100) }));
     return;
   }
   clearCredentials();
@@ -368,10 +602,11 @@ document.getElementById("totp-form").addEventListener("submit", async (e) => {
   sessionStorage.setItem("seika_admin_token", state.token);
   setSignedIn(true);
   await refreshActiveTab();
-});
+}));
 
-document.getElementById("create-user-form").addEventListener("submit", async (e) => {
+document.getElementById("create-user-form").addEventListener("submit", handle(async (e) => {
   e.preventDefault();
+  showAlert("");
   const username = document.getElementById("new-username").value.trim();
   const display_name = document.getElementById("new-display-name").value.trim() || undefined;
   const gender = document.getElementById("new-gender").value;
@@ -382,10 +617,11 @@ document.getElementById("create-user-form").addEventListener("submit", async (e)
   });
   e.target.reset();
   await renderUsers();
-});
+}));
 
-document.getElementById("create-invite-form").addEventListener("submit", async (e) => {
+document.getElementById("create-invite-form").addEventListener("submit", handle(async (e) => {
   e.preventDefault();
+  showAlert("");
   const rawHours = document.getElementById("invite-hours").value.trim();
   const expires_hours = rawHours ? Number(rawHours) : undefined;
   const data = await api("/admin/api/v1/invites", {
@@ -395,47 +631,106 @@ document.getElementById("create-invite-form").addEventListener("submit", async (
   document.getElementById("new-invite-code").textContent = data.code;
   document.getElementById("new-invite-box").classList.remove("hidden");
   await renderInvites();
-});
+}));
 
-document.getElementById("btn-copy-totp").addEventListener("click", async () => {
-  const secret = document.getElementById("totp-secret-text").textContent;
-  if (!secret) return;
-  await navigator.clipboard.writeText(secret);
-  const btn = document.getElementById("btn-copy-totp");
-  btn.textContent = t(41);
-  setTimeout(() => {
-    btn.textContent = t(40);
-  }, 1500);
-});
+function copyCode(button, source) {
+  const btn = byId(button);
+  btn.onclick = handle(async () => {
+    const code = byId(source).textContent;
+    if (!code) return;
+    try {
+      await navigator.clipboard.writeText(code);
+      btn.textContent = t(41);
+      setTimeout(() => { btn.textContent = t(40); }, 1500);
+    } catch {
+      showAlert(t(113));
+    }
+  });
+}
 
-document.getElementById("btn-copy-invite").addEventListener("click", async () => {
-  const code = document.getElementById("new-invite-code").textContent;
-  await navigator.clipboard.writeText(code);
-  document.getElementById("btn-copy-invite").textContent = t(41);
-  setTimeout(() => {
-    document.getElementById("btn-copy-invite").textContent = t(40);
-  }, 1500);
-});
+copyCode("btn-copy-invite", "new-invite-code");
+copyCode("btn-copy-totp", "totp-secret-text");
 
-document.getElementById("tabs-nav").addEventListener("click", async (e) => {
-  const btn = e.target.closest(".tab");
-  if (!btn) return;
-  state.activeTab = btn.dataset.tab;
+function toggleMenu(open) {
+  document.body.classList.toggle("menu-open", open);
+  const menu = byId("btn-menu");
+  menu.setAttribute("aria-expanded", String(open));
+  menu.dataset.label = open ? 112 : 111;
+  labelControl(menu);
+}
+
+function showTab(name) {
+  toggleMenu(false);
+  state.activeTab = name;
   for (const tab of document.querySelectorAll(".tab")) {
-    tab.classList.toggle("active", tab === btn);
+    const active = tab.dataset.tab === name;
+    tab.classList.toggle("active", active);
+    if (active) {
+      tab.setAttribute("aria-current", "page");
+      const key = name === "overview" ? 65 : tab.querySelector("span").dataset.i18n;
+      byId("page-title").dataset.i18n = key;
+      byId("page-title").textContent = t(key);
+    } else tab.removeAttribute("aria-current");
   }
   for (const panel of document.querySelectorAll(".tab-panel")) {
-    panel.classList.toggle("hidden", panel.id !== `tab-${state.activeTab}`);
+    panel.classList.toggle("hidden", panel.id !== "tab-" + name);
   }
-  await refreshActiveTab();
-});
+  byId("btn-invite").classList.toggle("hidden", name !== "overview");
+  window.scrollTo(0, 0);
+}
 
-document.getElementById("btn-refresh").addEventListener("click", () => refreshActiveTab());
+function setupSidebar() {
+  const grip = byId("resize");
+  const widthKey = "seika_admin_width";
+  function resize(value) {
+    const width = Math.min(332, Math.max(212, value));
+    document.documentElement.style.setProperty("--rail", width + "px");
+    grip.setAttribute("aria-valuenow", width);
+    return width;
+  }
+  resize(Number(localStorage.getItem(widthKey)) || 244);
+  grip.setAttribute("aria-valuemin", 212);
+  grip.setAttribute("aria-valuemax", 332);
+  grip.onpointerdown = (event) => {
+    if (event.button === 0) grip.setPointerCapture(event.pointerId);
+  };
+  grip.onpointermove = (event) => {
+    if (grip.hasPointerCapture(event.pointerId)) resize(event.clientX);
+  };
+  grip.onlostpointercapture = () => localStorage.setItem(widthKey, grip.getAttribute("aria-valuenow"));
+  grip.onkeydown = (event) => {
+    const delta = { ArrowLeft: -12, ArrowRight: 12 }[event.key];
+    if (!delta) return;
+    event.preventDefault();
+    localStorage.setItem(widthKey, resize(Number(grip.getAttribute("aria-valuenow")) + delta));
+  };
+  byId("btn-menu").onclick = () => toggleMenu(!document.body.classList.contains("menu-open"));
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && document.body.classList.contains("menu-open")) {
+      toggleMenu(false);
+      byId("btn-menu").focus();
+    }
+  });
+  document.addEventListener("click", handle(async (e) => {
+    if (!e.target.closest(".rail")) toggleMenu(false);
+    const btn = e.target.closest("[data-tab], [data-go]");
+    if (!btn || !state.token) return;
+    showTab(btn.dataset.go || btn.dataset.tab);
+    await refreshActiveTab();
+  }));
+}
+
+for (const el of document.querySelectorAll("[data-icon]")) el.prepend(icon(el.dataset.icon));
+setupSidebar();
+byId("period").onchange = drawActivity;
+
+
+document.getElementById("btn-refresh").addEventListener("click", handle(refreshActiveTab));
 document.getElementById("btn-logout").addEventListener("click", logout);
 
 const langSelect = document.getElementById("lang-select");
 const themeSelect = document.getElementById("theme-select");
-langSelect.addEventListener("change", () => loadLanguage(langSelect.value));
+langSelect.addEventListener("change", handle(() => loadLanguage(langSelect.value)));
 themeSelect.addEventListener("change", () => applyTheme(themeSelect.value));
 
 const savedTheme = localStorage.getItem("seika_admin_theme") || "system";
@@ -444,8 +739,4 @@ applyTheme(savedTheme);
 
 const savedLang = localStorage.getItem("seika_admin_lang") || "auto";
 langSelect.value = savedLang;
-loadLanguage(savedLang).then(() => {
-  if (state.token) {
-    setSignedIn(true);
-  }
-});
+handle(() => loadLanguage(savedLang))();

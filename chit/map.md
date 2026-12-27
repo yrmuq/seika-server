@@ -12,7 +12,7 @@
 - `src/ws.rs` — Real-time WebSocket hub with session revocation, bounded local queues and optional Redis pub/sub fan-out for multi-instance scaling.
 - `src/i18n.rs` — UTF-8 INI catalog loader (`languages/English.ini`, `languages/Russian.ini`) with BOM tolerance and English fallback.
 - `src/routes/` — REST v1 handlers (`health`, `auth`, `users`, `chats`, `votes`, `bots`, `calls`, `admin`).
-- `admin-ui/` — Standalone zero-bundler admin panel HTML/CSS/JS with live i18n and Light/Dark/System themes.
+- `admin-ui/` — Responsive Air admin panel with live language and theme selection, bundled Manrope, resizable navigation and an overview based on existing admin endpoints. `src/routes/admin.rs` serves the static resources.
 - `migrations/0001_initial.sql` — Initial domain-agnostic PostgreSQL schema.
 - `migrations/0005_call_history.sql` and `src/routes/history.sql` — call connection intervals, per-recipient ring limits, and live and completed call cards accounting for reconnects.
 - `deploy/` — Production `docker-compose.yml`, Caddyfile, and LiveKit configuration template.
