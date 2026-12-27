@@ -4,12 +4,12 @@
 - `src/config.rs` — Environment configuration loader and validator (domain, registration mode, security, storage, push, LiveKit, voting, webhooks).
 - `src/errors.rs` — Permanent `SEIKA-SRV-xxxx` error codes and JSON HTTP error responses.
 - `src/db.rs` — PostgreSQL pool, embedded SQL migrations, and `root` bootstrap.
-- `src/auth.rs` — Argon2id hashing, JWT minting/verification, RFC 6238 TOTP, sliding-window rate limiter, and brute-force lockout.
+- `src/auth.rs` — Argon2id hashing, JWT minting/verification, RFC 6238 TOTP, per-key 60-second fixed-window rate limiter, and brute-force lockout.
 - `src/storage.rs` — `StorageBackend` trait with AES-256-GCM encrypted local volume and SigV4 S3-compatible backend plus TTL cleanup.
 - `src/livekit.rs` — LiveKit JWT access token generator and screen-share quality preset definitions.
-- `src/push.rs` — `PushDispatcher` for ntfy, UnifiedPush and FCM HTTP v1. WebSockets use WsHub (FCM).
+- `src/push.rs` — `PushDispatcher` for ntfy, UnifiedPush and FCM HTTP v1.
 - `src/webhooks.rs` — Link button (`sign`, `url`) and HTTP(S) URL validation for inbound bot messages. `src/routes/bots.rs` issues and rotates bot tokens and handles JSON/multipart inbound posts (with optional inline `attachments` and `image_file` uploads). Migration 0009 revokes legacy credentials and stores the normalized token hash.
-- `src/ws.rs` — Real-time WebSocket hub with bounded local queues and optional Redis pub/sub fan-out for multi-instance scaling.
+- `src/ws.rs` — Real-time WebSocket hub with session revocation, bounded local queues and optional Redis pub/sub fan-out for multi-instance scaling.
 - `src/i18n.rs` — UTF-8 INI catalog loader (`languages/English.ini`, `languages/Russian.ini`) with BOM tolerance and English fallback.
 - `src/routes/` — REST v1 handlers (`health`, `auth`, `users`, `chats`, `votes`, `bots`, `calls`, `admin`).
 - `admin-ui/` — Standalone zero-bundler admin panel HTML/CSS/JS with live i18n and Light/Dark/System themes.

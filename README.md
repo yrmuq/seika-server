@@ -39,7 +39,7 @@ Chat uploads that remain unreferenced for seven days are removed. Deleting a cha
 - **Three Registration Policies:** Switch `REGISTRATION_MODE` in `.env` between `open`, one-time admin `invite`, or `disabled` (admin-only creation).
 - **Direct Chats & Two Group Governance Modes:** Creator-managed (`owner`) groups with active-successor transfer or conversion on exit, and egalitarian (`communist`) groups where member/bot changes require >50% of all members and name/avatar changes run open-proposal plurality votes.
 - **Interactive Webhook Bots:** User-owned bots with custom names/avatars, [one token per bot for inbound API requests](docs/protocol.md#bot-tokens), Markdown messages with `[spoiler]` and `[box]`/`[/hide]` tags, top-level `title`, optional images, attachments, and link buttons.
-- **Flexible Storage & Push Transports:** Encrypted-at-rest local volume or S3-compatible backend (`STORAGE_BACKEND=local|s3`), configurable `MAX_FILE_SIZE_MB` and `FILE_TTL_DAYS`, and three push transports (`websocket`, `ntfy`, `firebase`).
+- **Flexible Storage & Push Transports:** Encrypted-at-rest local volume or S3-compatible backend (`STORAGE_BACKEND=local|s3`), configurable `MAX_FILE_SIZE_MB` and `FILE_TTL_DAYS`, live updates via WebSocket, and push delivery via ntfy, UnifiedPush or Firebase.
 
 ---
 
@@ -156,40 +156,19 @@ Add an **HTTP Request** node pointing to `POST https://<SEIKA_DOMAIN>/api/v1/web
 
 ### Release Scheme
 
-Manual feature and fix releases are published from `main` via [Releases](https://github.com/yrmuq/seika-server/releases) ([Latest](https://github.com/yrmuq/seika-server/releases/latest)), and eligible dependency/security patches run on the weekly Friday schedule.
+The first stable release is pending. The [Releases page](https://github.com/yrmuq/seika-server/releases) will list published versions. [Latest](https://github.com/yrmuq/seika-server/releases/latest) and the default Compose image will become available with the first stable release. Manual releases use `main`. Eligible dependency and security patches run on Fridays after that release.
 
 ### Docker / Self-Hosting
 
-Copy [`.env.example`](.env.example) to `deploy/.env`, fill in strong secrets and `SEIKA_DOMAIN`, and start the stack using [`deploy/docker-compose.yml`](deploy/docker-compose.yml). The core service uses the stable GHCR image with an optional `APP_TAG` pin left unset by default:
-
-```yaml
-services:
-  seika-server:
-    image: ghcr.io/yrmuq/seika-server:${APP_TAG:-latest}
-    restart: unless-stopped
-    depends_on:
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-      livekit:
-        condition: service_started
-    env_file:
-      - .env
-    ports:
-      - "${ADMIN_HOST_BIND:-127.0.0.1}:8081:8081"
-    volumes:
-      - seika_storage:/data/storage
-```
-
-Run the full stack from [`deploy/docker-compose.yml`](deploy/docker-compose.yml) (add `--profile ntfy` to enable the bundled `ntfy` push relay):
+For a **new installation** after the first stable release, copy [.env.example](.env.example) to `deploy/.env` once. Set the domain, strong unique credentials and the storage key before starting the [full stack](deploy/docker-compose.yml). Keep the existing environment file and storage key when upgrading.
 
 ```bash
-cp .env.example deploy/.env
 docker compose -f deploy/docker-compose.yml up -d
 ```
 
-To update to the latest stable release (including major versions when `APP_TAG` is unset):
+Add `--profile ntfy` before `up` to enable the bundled relay. The application image defaults to `ghcr.io/yrmuq/seika-server:latest`. Set `APP_TAG` to pin an available version.
+
+Before updating an existing stack, follow the database backup and volume checks above. An unpinned update can include a major version.
 
 ```bash
 docker compose -f deploy/docker-compose.yml pull
