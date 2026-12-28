@@ -12,7 +12,7 @@
 - `src/ws.rs` — Real-time WebSocket hub with session revocation, bounded local queues and optional Redis pub/sub fan-out for multi-instance scaling.
 - `src/i18n.rs` — UTF-8 INI catalog loader (`languages/English.ini`, `languages/Russian.ini`) with BOM tolerance and English fallback.
 - `src/routes/` — REST v1 handlers (`health`, `auth`, `users`, `chats`, `votes`, `bots`, `calls`, `admin`).
-- `admin-ui/` — Responsive admin panel with top navigation, a resizable compact menu, live language and theme selection, and a 7/14-day activity graph from the audit log. `src/routes/admin.rs` serves its static resources including Manrope and the shared header and favicon image.
+- `admin-ui/` — Responsive admin panel with top navigation, a resizable compact menu, live language and theme selection, and a 7/14-day activity graph from the audit log. `src/routes/admin.rs` serves its static resources including Inter, Lucide icons and the shared header and favicon image.
 - `migrations/0001_initial.sql` — Initial domain-agnostic PostgreSQL schema.
 - `migrations/0005_call_history.sql` and `src/routes/history.sql` — call connection intervals, per-recipient ring limits, and live and completed call cards accounting for reconnects.
 - `deploy/` — Production `docker-compose.yml`, Caddyfile, and LiveKit configuration template.

@@ -197,7 +197,8 @@ Licensed under [GNU GPLv3](LICENSE).
 
 | Component | Upstream | License | Integration Details |
 |---|---|---|---|
-| Manrope | [googlefonts/manrope](https://github.com/googlefonts/manrope) | OFL-1.1 | Local typeface for the administration panel. |
+| Inter | [rsms/inter](https://github.com/rsms/inter) | [OFL-1.1](admin-ui/OFL.txt) | Local typeface for the administration panel. |
+| Lucide | [lucide-icons/lucide](https://github.com/lucide-icons/lucide) | [ISC and MIT](admin-ui/Lucide-LICENSE.txt) | Administration panel icons. |
 | LiveKit Server | [livekit/livekit](https://github.com/livekit/livekit) | Apache-2.0 | WebRTC SFU container for voice, video, and high-FPS screen sharing. |
 | Axum | [tokio-rs/axum](https://github.com/tokio-rs/axum) | MIT | Async HTTP and WebSocket server framework. |
 | SQLx | [launchbadge/sqlx](https://github.com/launchbadge/sqlx) | MIT / Apache-2.0 | Async PostgreSQL driver and migration runner. |
