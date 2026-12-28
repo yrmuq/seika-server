@@ -45,6 +45,7 @@ function labelControl(el) {
   if (!text) return;
   el.setAttribute("aria-label", text);
   if (el.dataset.placeholder) el.placeholder = text;
+  else if (el.tagName === "IMG") el.alt = text;
   else if (el.tagName !== "NAV") el.title = text;
 }
 
@@ -82,8 +83,10 @@ async function loadLanguage(choice) {
 }
 
 function applyTheme(theme) {
-  localStorage.setItem("seika_admin_theme", theme);
-  document.documentElement.dataset.theme = theme;
+  themeSelect.value = theme;
+  if (!themeSelect.value) themeSelect.value = "system";
+  document.documentElement.dataset.theme = themeSelect.value;
+  localStorage.setItem("seika_admin_theme", themeSelect.value);
 }
 
 function showAlert(msg) {
@@ -177,7 +180,7 @@ const paths = {
   audit: "M3 11a9 9 0 1 1 2 7M3 5v6h6m3-4v6l4 2",
   menu: "M3 6h18M3 12h18M3 18h18",
   language: "M21.5 12a9.5 9.5 0 1 1-19 0 9.5 9.5 0 0 1 19 0M2.5 12h19M12 2.5c-5.5 5-5.5 14 0 19 5.5-5 5.5-14 0-19",
-  theme: "M21 13A9 9 0 1 1 11 3a8 8 0 0 0 10 10Z",
+  theme: "M12 2C6 2 2 7 2 12s4 10 10 10c2 0 3-2 2-4s0-3 2-3h2c3 0 4-2 4-5 0-5-5-8-10-8ZM6 12h.2M9 7h.2M14 6h.2M18 10h.2",
   logout: "M10 4H4v16h6M9 12h12m-5-5 5 5-5 5",
   shield: "M12 2c2 2 6 3.5 8 4v6q0 7-8 10-8-3-8-10V6c2-.5 6-2 8-4ZM8.5 12l2 2 5-5",
   refresh: "M3 10a9 9 0 0 1 17-2m0-5v5h-5m6 6a9 9 0 0 1-17 2m0 5v-5h5",
@@ -212,25 +215,17 @@ function initials(user) {
   return node("span", "avatar", chars.toLocaleUpperCase());
 }
 
-function stat(section, label, value, users) {
+function stat(section, label, value) {
   const card = node("button", "stat " + section);
   card.dataset.go = section;
   const caption = node("span", "stat-label");
-  caption.append(icon(section), t(section === "invites" ? 13 : label));
+  caption.textContent = t(section === "invites" ? 13 : label);
   if (section === "invites") {
     card.title = t(label);
     card.setAttribute("aria-label", t(label) + " · " + value);
   }
   const figure = node("span", "figure");
-  figure.append(node("strong", "", value));
-  if (section === "users" && users?.length) {
-    const stack = node("span", "stack");
-    stack.setAttribute("aria-hidden", "true");
-    stack.append(...users.slice(0, 3).map(initials));
-    figure.append(stack);
-  } else {
-    figure.append(icon("right"));
-  }
+  figure.append(node("strong", "", value), icon("right"));
   card.append(caption, figure);
   return card;
 }
@@ -318,7 +313,9 @@ function drawActivity() {
   const total = node("p", "total");
   const sum = count.reduce((a, b) => a + b, 0);
   const form = new Intl.PluralRules(document.documentElement.lang).select(sum);
-  total.append(node("strong", "", sum), t({ one: 98, few: 108 }[form] || 73));
+  const range = new Intl.DateTimeFormat(document.documentElement.lang, { day: "numeric", month: "short" });
+  total.append(node("strong", "", sum), t({ one: 98, few: 108 }[form] || 73),
+    node("span", "date-range", range.formatRange(dates[0], today)));
   const chart = node("div", "chart");
   chart.style.setProperty("--step", (100 / (days - 1)) + "%");
   const axis = node("div", "ticks");
@@ -330,15 +327,9 @@ function drawActivity() {
   const fade = svg("linearGradient", { id: "fade", x2: "0%", y2: "100%" });
   fade.append(svg("stop", { offset: 0, "stop-color": "currentColor", "stop-opacity": .21 }),
     svg("stop", { offset: 1, "stop-color": "currentColor", "stop-opacity": 0 }));
-  let path = "M" + points[0].join(" ");
-  for (let i = 1; i < days; i++) {
-    const [x, y] = points[i];
-    const [prev, h] = points[i - 1];
-    const mid = (x + prev) / 2;
-    path += ` C${mid} ${h} ${mid} ${y} ${x} ${y}`;
-  }
+  const path = "M" + points.map((point) => point.join(" ")).join(" L");
   graph.append(fade, svg("path", { d: path + " V150 H0 Z", fill: "url(#fade)" }),
-    svg("path", { d: path, fill: "none", stroke: "currentColor", "stroke-width": 2.5, "vector-effect": "non-scaling-stroke" }));
+    svg("path", { d: path, fill: "none", stroke: "currentColor", "stroke-width": 2, "vector-effect": "non-scaling-stroke" }));
   chart.append(axis, graph);
   dates.forEach((date, i) => {
     const label = formatDate(date, { day: "numeric", month: "short" });
@@ -347,6 +338,7 @@ function drawActivity() {
     mark.style.left = (i * 100 / (days - 1)) + "%";
     mark.style.setProperty("--y", (100 * count[i] / cap) + "%");
     mark.tabIndex = 0;
+    mark.setAttribute("role", "img");
     mark.setAttribute("aria-label", text);
     const tick = days === 7 ? formatDate(date, { weekday: "short" }) : date.getDate();
     mark.append(node("span", "date", tick), node("span", "tip", text));
@@ -363,8 +355,7 @@ async function renderOverview() {
   if (revision !== state.revision || token !== state.token) return;
   const { users, chats, bots, open_invites } = data.counts;
   renderServer(data);
-  const accounts = stat("users", 12, users);
-  byId("overview-grid").replaceChildren(accounts, stat("chats", 14, chats),
+  byId("overview-grid").replaceChildren(stat("users", 12, users), stat("chats", 14, chats),
     stat("bots", 15, bots), stat("invites", 27, open_invites));
   const [audit, people] = await Promise.allSettled([
     api("/admin/api/v1/audit"), api("/admin/api/v1/users"),
@@ -374,9 +365,13 @@ async function renderOverview() {
   drawActivity();
   recent("events", state.logs, eventRow);
   recent("accounts", people.value, userRow);
-  if (people.value?.length) accounts.replaceWith(stat("users", 12, users, people.value));
 }
 
+function appendRow(body, row) {
+  const headings = body.parentElement.tHead.rows[0].cells;
+  for (const cell of row.cells) cell.dataset.heading = headings[cell.cellIndex].textContent;
+  body.append(row);
+}
 
 function prepareTable(name, entries) {
   const table = byId(name + "-table");
@@ -439,7 +434,7 @@ async function renderUsers() {
     tr.append(node("td", "", u.display_name), node("td", "", u.is_root ? t(93) : t(78)));
     tr.insertCell().append(node("span", u.is_disabled ? "disabled" : "enabled", u.is_disabled ? t(53) : t(52)));
     tr.appendChild(actions);
-    tbody.appendChild(tr);
+    appendRow(tbody, tr);
   }
 }
 
@@ -463,7 +458,7 @@ async function renderInvites() {
     });
     tdAct.appendChild(btn);
     tr.appendChild(tdAct);
-    tbody.appendChild(tr);
+    appendRow(tbody, tr);
   }
 }
 
@@ -488,7 +483,7 @@ async function renderChats() {
     });
     tdAct.appendChild(btn);
     tr.appendChild(tdAct);
-    tbody.appendChild(tr);
+    appendRow(tbody, tr);
   }
 }
 
@@ -516,7 +511,7 @@ async function renderBots() {
     });
     tdAct.appendChild(btn);
     tr.appendChild(tdAct);
-    tbody.appendChild(tr);
+    appendRow(tbody, tr);
   }
 }
 
@@ -534,7 +529,7 @@ async function renderAudit() {
       td.textContent = text;
       tr.appendChild(td);
     }
-    tbody.appendChild(tr);
+    appendRow(tbody, tr);
   }
 }
 
@@ -679,32 +674,48 @@ function showTab(name) {
   window.scrollTo(0, 0);
 }
 
-function setupSidebar() {
+function setupNavigation() {
   const grip = byId("resize");
   const widthKey = "seika_admin_width";
+  const menu = byId("btn-menu");
+  let preferredWidth = Number(localStorage.getItem(widthKey)) || 244;
+  const maxWidth = () => Math.max(212, Math.min(332, document.documentElement.clientWidth - 16));
   function resize(value) {
-    const width = Math.min(332, Math.max(212, value));
+    const width = Math.round(Math.min(maxWidth(), Math.max(212, value)));
     document.documentElement.style.setProperty("--rail", width + "px");
+    grip.setAttribute("aria-valuemax", maxWidth());
     grip.setAttribute("aria-valuenow", width);
-    return width;
   }
-  resize(Number(localStorage.getItem(widthKey)) || 244);
+  function rememberWidth() {
+    preferredWidth = Number(grip.getAttribute("aria-valuenow"));
+    localStorage.setItem(widthKey, preferredWidth);
+  }
+  resize(preferredWidth);
   grip.setAttribute("aria-valuemin", 212);
-  grip.setAttribute("aria-valuemax", 332);
+  window.addEventListener("resize", () => {
+    resize(preferredWidth);
+    if (!menu.offsetWidth) toggleMenu(false);
+  });
   grip.onpointerdown = (event) => {
     if (event.button === 0) grip.setPointerCapture(event.pointerId);
   };
   grip.onpointermove = (event) => {
     if (grip.hasPointerCapture(event.pointerId)) resize(event.clientX);
   };
-  grip.onlostpointercapture = () => localStorage.setItem(widthKey, grip.getAttribute("aria-valuenow"));
+  grip.onlostpointercapture = rememberWidth;
   grip.onkeydown = (event) => {
     const delta = { ArrowLeft: -12, ArrowRight: 12 }[event.key];
     if (!delta) return;
     event.preventDefault();
-    localStorage.setItem(widthKey, resize(Number(grip.getAttribute("aria-valuenow")) + delta));
+    resize(Number(grip.getAttribute("aria-valuenow")) + delta);
+    rememberWidth();
   };
-  byId("btn-menu").onclick = () => toggleMenu(!document.body.classList.contains("menu-open"));
+  menu.onclick = () => toggleMenu(!document.body.classList.contains("menu-open"));
+  document.addEventListener("focusin", (event) => {
+    if (document.body.classList.contains("menu-open") && !event.target.closest("#tabs-nav, #btn-menu")) {
+      toggleMenu(false);
+    }
+  });
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape" && document.body.classList.contains("menu-open")) {
       toggleMenu(false);
@@ -712,7 +723,7 @@ function setupSidebar() {
     }
   });
   document.addEventListener("click", handle(async (e) => {
-    if (!e.target.closest(".rail")) toggleMenu(false);
+    if (!e.target.closest("#tabs-nav, #btn-menu")) toggleMenu(false);
     const btn = e.target.closest("[data-tab], [data-go]");
     if (!btn || !state.token) return;
     showTab(btn.dataset.go || btn.dataset.tab);
@@ -721,7 +732,7 @@ function setupSidebar() {
 }
 
 for (const el of document.querySelectorAll("[data-icon]")) el.prepend(icon(el.dataset.icon));
-setupSidebar();
+setupNavigation();
 byId("period").onchange = drawActivity;
 
 
@@ -733,9 +744,7 @@ const themeSelect = document.getElementById("theme-select");
 langSelect.addEventListener("change", handle(() => loadLanguage(langSelect.value)));
 themeSelect.addEventListener("change", () => applyTheme(themeSelect.value));
 
-const savedTheme = localStorage.getItem("seika_admin_theme") || "system";
-themeSelect.value = savedTheme;
-applyTheme(savedTheme);
+applyTheme(localStorage.getItem("seika_admin_theme") || "system");
 
 const savedLang = localStorage.getItem("seika_admin_lang") || "auto";
 langSelect.value = savedLang;

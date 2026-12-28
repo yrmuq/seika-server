@@ -21,6 +21,7 @@ pub fn routes() -> Router<AppState> {
         .route("/app.js", get(serve_js))
         .route("/style.css", get(serve_css))
         .route("/manrope.ttf", get(serve_font))
+        .route("/seika.png", get(serve_logo))
         .route("/admin/languages/{file}", get(serve_language))
         .route("/admin/api/v1/overview", get(overview))
         .route("/admin/api/v1/users", get(list_users).post(create_user))
@@ -69,6 +70,10 @@ async fn serve_css(State(state): State<AppState>) -> ApiResult<Response<Body>> {
 
 async fn serve_font(State(state): State<AppState>) -> ApiResult<Response<Body>> {
     serve_static_asset(&state, "manrope.ttf", "font/ttf").await
+}
+
+async fn serve_logo(State(state): State<AppState>) -> ApiResult<Response<Body>> {
+    serve_static_asset(&state, "seika.png", "image/png").await
 }
 
 async fn serve_language(

@@ -4,18 +4,16 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Seika Admin</title>
+  <link rel="icon" type="image/png" href="/seika.png" />
   <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
-  <aside class="rail">
+  <header class="rail">
+    <button id="btn-menu" class="btn icon-btn" aria-controls="tabs-nav" aria-expanded="false" data-label="111" data-icon="menu"></button>
     <div class="brand">
-      <svg viewBox="0 0 32 32" width="36" height="36" aria-hidden="true">
-        <circle cx="16" cy="16" r="16" fill="var(--blue)"/>
-        <path d="M9 11v10m7-15v20m7-16v12" stroke="white" stroke-width="3.5"/>
-      </svg>
+      <img src="/seika.png" alt="" width="34" height="34" />
       Seika <span>Admin</span>
     </div>
-    <button id="btn-menu" class="btn icon-btn" aria-controls="tabs-nav" aria-expanded="false" data-label="111" data-icon="menu"></button>
     <nav id="tabs-nav" data-label="92">
       <button class="tab active" data-tab="overview" data-icon="overview" aria-current="page"><span data-i18n="11">Overview</span></button>
       <button class="tab" data-tab="users" data-icon="users"><span data-i18n="12">Users</span></button>
@@ -23,6 +21,7 @@
       <button class="tab" data-tab="chats" data-icon="chats"><span data-i18n="14">Chats</span></button>
       <button class="tab" data-tab="bots" data-icon="bots"><span data-i18n="15">Bots</span></button>
       <button class="tab" data-tab="audit" data-icon="audit"><span data-i18n="16">Audit Log</span></button>
+      <div id="resize" role="separator" aria-controls="tabs-nav" aria-orientation="vertical" tabindex="0" data-label="91"></div>
     </nav>
     <div class="controls">
       <label class="picker" data-icon="language">
@@ -39,12 +38,13 @@
           <option value="system" data-i18n="19">System</option>
           <option value="light" data-i18n="20">Light</option>
           <option value="dark" data-i18n="21">Dark</option>
+          <option value="rose-white" data-i18n="114">Rose White</option>
+          <option value="rose-black" data-i18n="115">Rose Black</option>
         </select>
       </label>
       <button id="btn-logout" class="btn icon-btn hidden" data-label="10" data-icon="logout"></button>
     </div>
-    <div id="resize" role="separator" aria-orientation="vertical" tabindex="0" data-label="91"></div>
-  </aside>
+  </header>
 
   <main>
     <div id="alert-box" class="alert hidden" role="alert"></div>
@@ -69,7 +69,7 @@
         <div id="totp-setup-box" class="secret-box hidden">
           <p data-i18n="8">Scan or copy this TOTP secret into your authenticator app</p>
           <div id="totp-qr-wrap" class="qr-wrap hidden">
-            <img id="totp-qr-img" alt="TOTP QR code" width="220" height="220" />
+            <img id="totp-qr-img" alt="TOTP QR code" data-label="116" width="220" height="220" />
           </div>
           <div class="copy-row">
             <code id="totp-secret-text"></code>
@@ -86,7 +86,7 @@
 
     <section id="dashboard-view" class="hidden">
       <header class="page-head">
-        <div>
+        <div class="page-title">
           <div class="domain hidden" id="server-domain"></div>
           <h1 id="page-title" data-i18n="65">Server overview</h1>
         </div>
@@ -99,7 +99,7 @@
       <div id="tab-overview" class="tab-panel">
         <div id="overview-grid"></div>
         <div class="board">
-          <section class="card">
+          <section class="card plot">
             <div class="card-head">
               <h2 data-i18n="67">Activity</h2>
               <select id="period" data-label="97">
@@ -114,14 +114,14 @@
             <dl id="server-info"></dl>
             <div class="call-count" data-icon="phone"><span data-i18n="26">Active calls</span><strong id="calls"></strong></div>
           </section>
-          <section class="card">
+          <section class="card recent-events">
             <div class="card-head">
               <h2 data-i18n="69">Recent events</h2>
               <button class="link" data-go="audit" data-icon="right"><span data-i18n="70">View all</span></button>
             </div>
             <div id="events"></div>
           </section>
-          <section class="card">
+          <section class="card recent-accounts">
             <div class="card-head">
               <h2 data-i18n="12">Users</h2>
               <button class="link" data-go="users" data-icon="right"><span data-i18n="70">View all</span></button>
