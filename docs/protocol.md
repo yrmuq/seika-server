@@ -22,6 +22,7 @@ All identifiers are UUIDv7 strings. No domain names are persisted in database re
 - `POST /api/v1/chats/:id/members`, `DELETE /api/v1/chats/:id/members/:user_id`, `POST /api/v1/chats/:id/bots`, `DELETE /api/v1/chats/:id/bots/:bot_id` — Direct membership management (only `owner` mode).
 - `POST /api/v1/chats/:id/leave` — Leave group. In `owner` mode, creator must pass `action: "transfer"` (`new_owner_id`), `action: "convert_communist"`, or `action: "delete"` (if sole member).
 - `GET /api/v1/chats/:id/messages`, `POST /api/v1/chats/:id/messages` — Paginated history and message sending (`body`, `attachments`, `reply`, and validated `shares` group/bot cards).
+- `DELETE /api/v1/chats/:id/messages/:message_id` removes a visible message from server history and broadcasts `message.deleted`. Members can delete their own messages. Bot owners can also delete a bot post in their own direct chat with that bot. This grants no editing rights or group moderation privileges.
 - `GET /api/v1/chats/:id/votes`, `POST /api/v1/chats/:id/votes`, `POST /api/v1/votes/:id/options`, `POST /api/v1/votes/:id/cast` — Communist group voting (`add_member`, `remove_member`, `add_bot`, `remove_bot`, `change_name`, `change_avatar`, `change_privacy`).
 - `POST /api/v1/chats/:id/call/start`, `POST /api/v1/chats/:id/call/join`, `POST /api/v1/chats/:id/call/leave`, `GET /api/v1/chats/:id/call` — Skype-style group/DM calls with LiveKit token minting and E2EE room key coordination.
 - `GET /api/v1/bots` (`?q=...&include_public=true`), `POST /api/v1/bots`, `PATCH /api/v1/bots/:id`, `DELETE /api/v1/bots/:id`, `POST /api/v1/bots/:id/avatar`, `POST /api/v1/bots/:id/open`, `POST /api/v1/bots/:id/reroll-token` — User-owned and public bot discovery (`is_private` defaults to `true`), DM opening (including via `from_message_id` share card), and full DM cleanup on bot delete.
@@ -40,7 +41,7 @@ Creating a bot or calling `POST /api/v1/bots/:id/reroll-token` as its owner retu
 ## WebSocket (`/api/v1/ws?token=<access_token>`)
 
 Server pushes JSON frames `{ "type": "...", "payload": { ... } }`:
-- `message.created`, `message.updated`
+- `message.created`, `message.updated`, `message.deleted` (deleted message `id` and `chat_id`)
 - `chat.created`, `chat.updated`, `chat.member_joined`, `chat.member_left`, `chat.preferences`
 - `vote.created`, `vote.updated`, `vote.resolved`
 - `call.ringing`, `call.participant_joined`, `call.participant_left`, `call.ended`

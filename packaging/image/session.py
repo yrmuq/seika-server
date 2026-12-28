@@ -80,6 +80,15 @@ request(f"chats/{direct_id}/messages", {"body": "Hello"}, token)
 for viewer, mine in [(token, True), (peers[0]["access_token"], False)]:
     assert next(c for c in request("chats", token=viewer) if c["id"] == direct_id)["last_message_is_mine"] is mine
 bot = request("bots", {"name": "Example"}, token)
+post = request("webhooks/bot/" + bot["id"], {"title": "Forecast"}, bot["api_token"])
+bot_messages = "chats/" + bot["dm_chat_id"] + "/messages"
+post_path = bot_messages + "/" + post["id"]
+request(post_path, {"body": "Changed"}, token, method="PATCH", status=403)
+reply = request(bot_messages, {"body": "Thanks", "reply": post["id"]}, token)
+request(post_path, token=token, method="DELETE")
+remaining = request(bot_messages, token=token)
+assert [m["id"] for m in remaining] == [reply["id"]]
+assert remaining[0]["reply"] == post["id"] and remaining[0].get("quote") is None
 request("bots/" + bot["id"], token=root, base=ADMIN, method="DELETE")
 assert all(r["id"] != bot["dm_chat_id"] for r in request("chats", token=token))
 owner = peers[1]

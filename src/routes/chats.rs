@@ -1542,7 +1542,7 @@ async fn edit_message(
             "The three-hour edit window has expired",
         ));
     }
-    expire_removed(&mut tx, chat, previous).await?;
+    expire_removed(&mut tx, chat, previous, None).await?;
     let msg = message_json(&mut tx, chat, id).await?;
     tx.commit().await?;
     let members = chat_member_ids(&state.db, chat).await?;
@@ -1568,21 +1568,56 @@ async fn expire_removed(
     db: &mut sqlx::PgConnection,
     chat: Uuid,
     previous: serde_json::Value,
+    image: Option<Uuid>,
 ) -> ApiResult<()> {
-    if previous.as_array().is_none_or(Vec::is_empty) {
+    if image.is_none() && previous.as_array().is_none_or(Vec::is_empty) {
         return Ok(());
     }
     sqlx::query(
         "UPDATE files f SET expires_at=NOW() WHERE f.chat_id=$1
-      AND f.id IN (SELECT (a->>'id')::uuid FROM jsonb_array_elements($2) a)
+      AND (f.id=$3 OR f.id IN (SELECT (a->>'id')::uuid FROM jsonb_array_elements($2) a))
       AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.chat_id=$1
-          AND m.attachments @> jsonb_build_array(jsonb_build_object('id', f.id)))",
+          AND (m.image_file=f.id OR m.attachments @> jsonb_build_array(jsonb_build_object('id', f.id))))",
     )
     .bind(chat)
     .bind(previous)
+    .bind(image)
     .execute(db)
     .await?;
     Ok(())
+}
+
+async fn remove_message(
+    db: &mut sqlx::PgConnection,
+    chat: Uuid,
+    id: Uuid,
+    user: Uuid,
+) -> ApiResult<()> {
+    let (attachments, image) = sqlx::query_as(
+        "DELETE FROM messages m USING chat_members viewer
+         WHERE m.chat_id=$1 AND m.id=$2 AND m.call_history IS NULL
+           AND viewer.chat_id=m.chat_id AND viewer.user_id=$3
+           AND m.created_at > COALESCE(viewer.cleared_at, '-infinity')
+           AND (
+             (m.sender_user_id=$3 AND m.sender_bot_id IS NULL)
+             OR (m.sender_user_id IS NULL AND EXISTS (
+               SELECT 1 FROM chat_bots cb
+               JOIN bots b ON b.id=cb.bot_id
+               JOIN chats c ON c.id=cb.chat_id
+               WHERE cb.chat_id=m.chat_id AND cb.bot_id=m.sender_bot_id
+                 AND b.owner_id=$3 AND c.kind='direct'
+                 AND c.direct_key='bot:' || b.id::text || ':' || b.owner_id::text
+             ))
+           )
+         RETURNING m.attachments, m.image_file",
+    )
+    .bind(chat)
+    .bind(id)
+    .bind(user)
+    .fetch_optional(&mut *db)
+    .await?
+    .ok_or_else(|| ApiError::forbidden("You cannot delete this message"))?;
+    expire_removed(db, chat, attachments, image).await
 }
 
 async fn delete_message(
@@ -1592,12 +1627,7 @@ async fn delete_message(
 ) -> ApiResult<Json<serde_json::Value>> {
     require_membership(&state.db, chat, auth.id).await?;
     let mut tx = state.db.begin().await?;
-    let previous = own_attachments(&mut tx, chat, id, auth.id).await?;
-    sqlx::query("DELETE FROM messages WHERE id=$1")
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
-    expire_removed(&mut tx, chat, previous).await?;
+    remove_message(&mut tx, chat, id, auth.id).await?;
     tx.commit().await?;
     let members = chat_member_ids(&state.db, chat).await?;
     let payload = serde_json::json!({"id":id,"chat_id":chat});
@@ -1629,6 +1659,125 @@ pub(super) async fn delete_locked(db: &mut sqlx::PgConnection, chat: Uuid) -> Ap
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL database in DATABASE_URL"]
+    async fn bot_owner_removes_only_visible_posts_in_their_own_dm() -> Result<(), sqlx::Error> {
+        let db = sqlx::PgPool::connect(&std::env::var("DATABASE_URL").unwrap()).await?;
+        sqlx::migrate!("./migrations").run(&db).await?;
+        let mut tx = db.begin().await?;
+        let (owner, subscriber, bot) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        for user in [owner, subscriber] {
+            sqlx::query(
+                "INSERT INTO users(id,username,display_name,password_hash,totp_secret,gender)
+                         VALUES ($1,$2,'test','','','other')",
+            )
+            .bind(user)
+            .bind(user.to_string())
+            .execute(&mut *tx)
+            .await?;
+        }
+        sqlx::query("INSERT INTO bots(id,owner_id,username,name) VALUES ($1,$2,$3,'Weather')")
+            .bind(bot)
+            .bind(owner)
+            .bind(bot.to_string())
+            .execute(&mut *tx)
+            .await?;
+        let (dm, other, group) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        let (post, private_post, group_post) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        for (chat, user, id) in [
+            (dm, owner, post),
+            (other, subscriber, private_post),
+            (group, owner, group_post),
+        ] {
+            let (kind, mode, key) = if chat == group {
+                ("group", "owner", None)
+            } else {
+                ("direct", "direct", Some(format!("bot:{bot}:{user}")))
+            };
+            sqlx::query(
+                "INSERT INTO chats(id,kind,governance_mode,direct_key) VALUES($1,$2,$3,$4)",
+            )
+            .bind(chat)
+            .bind(kind)
+            .bind(mode)
+            .bind(key)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query("INSERT INTO chat_members(chat_id,user_id) VALUES($1,$2)")
+                .bind(chat)
+                .bind(user)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("INSERT INTO chat_bots(chat_id,bot_id) VALUES($1,$2)")
+                .bind(chat)
+                .bind(bot)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query(
+                "INSERT INTO messages(id,chat_id,sender_bot_id,title) VALUES($1,$2,$3,'Forecast')",
+            )
+            .bind(id)
+            .bind(chat)
+            .bind(bot)
+            .execute(&mut *tx)
+            .await?;
+        }
+        for (chat, id, user) in [
+            (other, private_post, subscriber),
+            (other, private_post, owner),
+            (group, group_post, owner),
+            (dm, private_post, owner),
+            (dm, post, subscriber),
+        ] {
+            assert_eq!(
+                remove_message(&mut tx, chat, id, user)
+                    .await
+                    .unwrap_err()
+                    .status,
+                axum::http::StatusCode::FORBIDDEN
+            );
+        }
+        assert!(own_attachments(&mut tx, dm, post, owner).await.is_err());
+        sqlx::query("UPDATE chat_members SET cleared_at=now() WHERE chat_id=$1")
+            .bind(dm)
+            .execute(&mut *tx)
+            .await?;
+        assert!(remove_message(&mut tx, dm, post, owner).await.is_err());
+        sqlx::query("UPDATE chat_members SET cleared_at=NULL WHERE chat_id=$1")
+            .bind(dm)
+            .execute(&mut *tx)
+            .await?;
+
+        let (image, shared, reply) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        for file in [image, shared] {
+            sqlx::query("INSERT INTO files(id,chat_id,uploader_bot_id,storage_key,filename,content_type,size_bytes)
+                         VALUES($1,$2,$3,$4,'map.png','image/png',1)")
+                .bind(file).bind(dm).bind(bot).bind(file.to_string()).execute(&mut *tx).await?;
+        }
+        sqlx::query("UPDATE messages SET image_file=$2, attachments=$3 WHERE id=$1")
+            .bind(post)
+            .bind(image)
+            .bind(serde_json::json!([{"id": shared}]))
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("INSERT INTO messages(id,chat_id,sender_bot_id,reply,image_file) VALUES($1,$2,$3,$4,$5)")
+            .bind(reply).bind(dm).bind(bot).bind(post).bind(shared).execute(&mut *tx).await?;
+        remove_message(&mut tx, dm, post, owner).await.unwrap();
+        let remaining: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM messages WHERE chat_id=$1")
+            .bind(dm)
+            .fetch_all(&mut *tx)
+            .await?;
+        assert_eq!(remaining, [reply]);
+        let expired: Vec<Uuid> =
+            sqlx::query_scalar("SELECT id FROM files WHERE chat_id=$1 AND expires_at <= now()")
+                .bind(dm)
+                .fetch_all(&mut *tx)
+                .await?;
+        assert_eq!(expired, [image]);
+        tx.rollback().await
+    }
+
     #[tokio::test]
     #[ignore = "requires a disposable PostgreSQL database in DATABASE_URL"]
     async fn repeated_send_has_one_receipt() {

@@ -22,6 +22,7 @@
 - Connection-aware clients confirm media sessions after LiveKit connects. Count only overlapping participation in conversation duration so ringing and reconnect gaps do not inflate it.
 - One call occupies one message at its original start time. Update it in place so later chat messages keep their position and sidebar preview.
 - Keep the reply target ID when the original disappears so clients can distinguish a deleted quote from a standalone message.
+- A bot owner can delete visible bot posts only in their own direct chat with that bot. Only human authors can edit their own messages. Keep files referenced by any remaining attachment or inline image.
 - Suppress message notifications on read rather than account presence. An idle desktop can stay online while its owner uses another device.
 - Require an explicit gender choice for new users. Return the value only to the account owner and use grammatical forms for the last-seen status in direct chats.
 - Keep manual unread separate from `last_read_at` and filter cleared direct-chat history and quotes per viewer so marking unread or deleting a direct chat never alters the peer's read receipts or history.
