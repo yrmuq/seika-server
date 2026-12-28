@@ -112,6 +112,7 @@ struct LastMessageRow {
     call_history: Option<serde_json::Value>,
     title: Option<String>,
     body: String,
+    sender_user_id: Option<Uuid>,
     sender_bot_id: Option<Uuid>,
     created_at: chrono::DateTime<Utc>,
     has_attachments: bool,
@@ -168,7 +169,7 @@ async fn load_chat_details(
             .into_iter()
             .collect();
     let latest:Vec<LastMessageRow> = sqlx::query_as(
-        "SELECT m.chat_id,m.title,m.body,m.call_history,m.sender_bot_id,m.created_at,
+        "SELECT m.chat_id,m.title,m.body,m.call_history,m.sender_user_id,m.sender_bot_id,m.created_at,
          jsonb_array_length(m.attachments)>0 AS has_attachments, jsonb_array_length(m.shares)>0 AS has_shares
          FROM unnest($1::uuid[]) AS c(id)
          LEFT JOIN chat_members viewer ON viewer.chat_id=c.id AND viewer.user_id=$2
@@ -252,6 +253,8 @@ async fn load_chat_details(
         "last_call_history":last_msg.as_ref().and_then(|m|m.call_history.as_ref()),
         "last_message_at": last_message_at,
         "last_message_from_bot": last_message_from_bot,
+        "last_message_is_mine": viewer_id.is_some_and(|id| last_msg.as_ref()
+            .is_some_and(|m| m.sender_user_id == Some(id) && m.call_history.is_none())),
         "created_at": chat.created_at,
         "updated_at": chat.updated_at,
         "members": members.into_iter().map(|m| serde_json::json!({

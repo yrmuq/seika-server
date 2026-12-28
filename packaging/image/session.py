@@ -55,7 +55,8 @@ with concurrent.futures.ThreadPoolExecutor(4) as pool:
 message = records[0]["id"]
 assert all(r["id"] == message for r in records)
 assert len(request(path, token=token)) == 1
-assert request("chats", token=token)[0]["last_message_preview"] == "Hidden"
+summary = request("chats", token=token)[0]
+assert summary["last_message_preview"] == "Hidden" and summary["last_message_is_mine"]
 request(path, {"body": "reply", "reply": message}, token)
 assert request(path, token=token)[1]["quote"]["text"] == "Hidden"
 assert request(path + "?id=" + message, token=token)[0]["id"] == message
@@ -74,6 +75,10 @@ with concurrent.futures.ThreadPoolExecutor(4) as pool:
     direct = list(pool.map(lambda _: request("chats/direct", {"peer_user_id": peers[0]["user"]["id"]},
                                              token), range(4)))
 assert len({r["id"] for r in direct}) == 1
+direct_id = direct[0]["id"]
+request(f"chats/{direct_id}/messages", {"body": "Hello"}, token)
+for viewer, mine in [(token, True), (peers[0]["access_token"], False)]:
+    assert next(c for c in request("chats", token=viewer) if c["id"] == direct_id)["last_message_is_mine"] is mine
 bot = request("bots", {"name": "Example"}, token)
 request("bots/" + bot["id"], token=root, base=ADMIN, method="DELETE")
 assert all(r["id"] != bot["dm_chat_id"] for r in request("chats", token=token))

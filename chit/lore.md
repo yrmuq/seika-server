@@ -2,6 +2,8 @@
 
 ## Required Behavior
 
+- Compute last_message_is_mine per viewer from the same visible message as the chat preview. Calls and empty chats never get delivery marks.
+
 - Reserve optional client UUIDv7 message receipts atomically with the message. Preserve acknowledgements across deletion without exposing cleared content.
 - Bind challenges and access tokens to the refresh session. Rotate its token in place, remove push registrations and end sessions on credential resets.
 - Preserve standalone private uploads. Reclaim unreferenced chat uploads after seven days and schedule deleted chats’ files for retryable removal.
