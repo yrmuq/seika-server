@@ -6,26 +6,18 @@ on:
       reservation:
         type: string
         required: true
+      revision:
+        type: string
+        required: true
 
-permissions:
-  contents: read
+permissions: {}
 
 jobs:
-  check:
-    if: startsWith(github.ref, 'refs/tags/reserved/')
-    runs-on: ubuntu-26.04
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: yrmuq/.github
-          ref: main
-          path: shared-ci
-          persist-credentials: false
-      - env:
-          GH_TOKEN: ${{ github.token }}
-          RID: ${{ inputs.reservation }}
-        run: python3 shared-ci/ci/version.py
+  version:
+    permissions:
+      contents: read
+      statuses: write
+    uses: yrmuq/.github/.github/workflows/version-status.yml@main
+    with:
+      reservation: ${{ inputs.reservation }}
+      revision: ${{ inputs.revision }}

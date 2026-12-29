@@ -181,7 +181,7 @@ impl IntoResponse for ApiError {
 
 impl From<sqlx::Error> for ApiError {
     fn from(err: sqlx::Error) -> Self {
-        tracing::error!(error = %err, "database error");
+        tracing::error!(code = "SEIKA-SRV-9002", error = %err, "database error");
         Self::internal("Database error")
     }
 }

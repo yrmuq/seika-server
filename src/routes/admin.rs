@@ -50,9 +50,19 @@ async fn serve_static_asset(
     let bytes = tokio::fs::read(&path)
         .await
         .map_err(|_| ApiError::not_found("Admin UI asset not found"))?;
+    let body = if filename == "index.html" && env!("CARGO_PKG_VERSION_PRE").starts_with("dev.") {
+        let html =
+            String::from_utf8(bytes).map_err(|_| ApiError::internal("Admin page must be UTF-8"))?;
+        Body::from(
+            html.replacen(r#"data-channel="stable""#, r#"data-channel="dev""#, 1)
+                .replace("Seika Admin", "Seika Admin dev"),
+        )
+    } else {
+        Body::from(bytes)
+    };
     Response::builder()
         .header(CONTENT_TYPE, content_type)
-        .body(Body::from(bytes))
+        .body(body)
         .map_err(|_| ApiError::internal("Failed to build static response"))
 }
 

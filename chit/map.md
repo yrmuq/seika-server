@@ -15,13 +15,13 @@
 - `src/routes/chats.rs` checks message edit and personal clearance versions and reserves group creation receipts in the existing audit log. See `docs/protocol.md` for client preconditions.
 - `src/routes/chats.rs` builds viewer-specific chat previews and outgoing message flags, checks message deletion rights for authors and bot owners, and expires unreferenced attachments and inline images.
 - `src/routes/` — REST v1 handlers (`health`, `auth`, `users`, `chats`, `votes`, `bots`, `calls`, `admin`).
-- `admin-ui/` — Responsive admin panel with top navigation, a resizable compact menu, live language and theme selection, and a 7/14-day activity graph from the audit log. `src/routes/admin.rs` serves its static resources including Inter, Lucide icons and the shared header and favicon image.
+- `admin-ui/` — Responsive admin panel with top navigation, a resizable compact menu, live language and theme selection, and a 7/14-day activity graph from the audit log. `src/routes/admin.rs` serves its static resources including Inter, Lucide icons and the shared header and favicon image. The Cargo prerelease version selects the development page channel, which isolates browser preferences and the admin session.
 - `migrations/0001_initial.sql` — Initial domain-agnostic PostgreSQL schema.
 - Migration 0015 and `src/routes/calls.rs` stage device handovers and preserve anonymous conversation intervals. `src/routes/votes.rs` recounts eligible ballots when membership changes and at expiry.
 - Migration 0017 adds bot receipts, message ordering and admin pagination indexes, and schedules detached uploads for removal. `src/routes/admin.rs` and `admin-ui/app.js` paginate chats, invites and bots by timestamp and ID.
 - `migrations/0005_call_history.sql` and `src/routes/history.sql` — call connection intervals, per-recipient ring limits, and live and completed call cards accounting for reconnects.
 - `deploy/` — Production `docker-compose.yml`, Caddyfile, and LiveKit configuration template.
-- `migrations/0006_message_replies.sql` and `src/routes/messages.sql` — reply references, live quote previews and edit timestamps. Retire 0006 after rollout and baseline consolidation.
+- `migrations/0006_message_replies.sql` and `src/routes/messages.sql` — reply references, live quote previews and edit timestamps.
 - `migrations/0007_push_installations.sql` — account-specific installation identity and UnifiedPush transport.
 - `migrations/0008_profile_gender.sql` backfills existing users and requires explicit values on insert. `src/routes/users.rs` validates profile changes and signals presence refreshes to direct contacts.
 - `migrations/0010_chat_preferences.sql` and `src/routes/chat_actions.rs` — per-member mute expiration, manual unread flag, personal direct-chat clearing/hiding, cleared-history message broadcast filtering, and mute-aware call ringing. `src/routes/bots.rs` also reopens hidden owner bot chats via `POST /api/v1/bots/{id}/open`.
@@ -29,4 +29,7 @@
 - `migrations/0012_bot_features.sql` — historical bot feature migration superseded by 0014.
 - `migrations/0013_bot_full.sql` — historical bot expansion migration superseded by 0014.
 - `migrations/0014_simplify_bot_messages.sql` — renames `messages.content` → `body`, `messages.reply_to` → `reply`, and `bots.allow_critical_push` → `critical_push`; adds top-level `messages.title`, `image_url`, and `image_file` (backfilled from `card`); converts link buttons to `{ sign, url }`; removes `card`, `external_id`, `metadata`, `expires_at`, `chats.topic`, `bots.recent_errors`, outbound webhook columns, and `bot_webhook_deliveries`.
-- `packaging/image/database.sh` and `session.py` test a disposable PostgreSQL cluster, persistence after replacement, the running image, vote counts after leaving, read cursors, bot retries, pagination, read-only conversations after account removal and session invalidation.
+- `.github/project.yml` defines the image, version files, test commands and package refresh input for the shared Docker workflows. Both Ubuntu stages in `Dockerfile` consume `packaging/image/ubuntu.txt`.
+- `packaging/image/check.sh` runs the Rust, database and Compose checks. `smoke.sh` checks the image version, configuration and bundled resources.
+- `packaging/image/database.sh` and `session.py` test a disposable PostgreSQL cluster, persistence after replacement, the running image, admin channel, vote counts after leaving, read cursors, bot retries, pagination, read-only conversations after account removal and session invalidation.
+- `docs/protocol.md` covers the public and admin APIs, webhook examples, retries and real-time events. `docs/mobile.md` describes push transports. `docs/recovery.md` covers restoring data and testing upgrades.

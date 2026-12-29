@@ -7,11 +7,11 @@
 
 :root {
   color-scheme: light dark;
-  --canvas: light-dark(#fff, #18191b);
-  --nav: light-dark(#fff, #202124);
-  --paper: light-dark(#fff, #242528);
-  --soft: light-dark(#edf2f8, #2c2d31);
-  --line: light-dark(#dfe6ee, #3a3b40);
+  --canvas: light-dark(#f2f2f2, #1b1b1b);
+  --nav: light-dark(#f7f7f7, #202020);
+  --paper: light-dark(#fafafa, #262626);
+  --soft: light-dark(#ededed, #303030);
+  --line: light-dark(#dcdcdc, #404040);
   --ink: light-dark(#162439, #f2f2f3);
   --muted: light-dark(#5e6f84, #b4b5bb);
   --primary: light-dark(#175bd5, #79b0ff);
@@ -117,6 +117,7 @@ input:focus, select:focus { border-color: var(--accent); }
 .brand strong { font-weight: 900; }
 .brand span { font-size: .75rem; font-weight: 610; letter-spacing: normal; color: var(--muted); margin-top: 5px; }
 .brand img { border-radius: 9px; }
+[data-channel="dev"] .brand::after { content: " dev"; font-size: .75rem; letter-spacing: normal; color: var(--muted); }
 #btn-menu, #tabs-nav { display: none; }
 .signed-in #tabs-nav { display: flex; justify-content: center; gap: clamp(6px, 1.5vw, 24px); }
 .tab {
@@ -538,4 +539,9 @@ dialog .option:hover { background: var(--soft); }
 @media (max-height: 35rem) {
   .rail { position: relative; }
   .alert { top: 0; }
+}
+
+@media (forced-colors: active) {
+  .primary, .tab.active { border: 1px solid ButtonText; }
+  .rail, .card, dialog { border: 1px solid CanvasText; }
 }

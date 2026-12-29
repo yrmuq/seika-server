@@ -1,2 +1,10 @@
-
-firebase.json
+**
+!Cargo.toml
+!Cargo.lock
+!migrations/
+!src/
+!admin-ui/
+!languages/
+!packaging/image/ubuntu.txt
+**/*.[eE][nN][vV]*
+**/firebase.json

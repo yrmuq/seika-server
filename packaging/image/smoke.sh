@@ -6,15 +6,19 @@ IMAGE="${1:?Usage: smoke.sh <image>}"
 # 1. Verify binary starts and prints version
 VERSION_OUT="$(docker run --rm --network=none "$IMAGE" --version)"
 echo "Binary version: $VERSION_OUT"
-test -n "$VERSION_OUT"
+test "$VERSION_OUT" = "seika-server $(<VERSION)"
 
 # 2. Verify config validation succeeds with complete environment
+export SEIKA_JWT_SECRET SEIKA_STORAGE_KEY LIVEKIT_API_SECRET
+SEIKA_JWT_SECRET=$(openssl rand -hex 32)
+SEIKA_STORAGE_KEY=$(openssl rand -hex 32)
+LIVEKIT_API_SECRET=$(openssl rand -hex 32)
 CONFIG_OUT="$(docker run --rm --network=none \
   -e SEIKA_DOMAIN=smoke.invalid \
-  -e DATABASE_URL=postgres://seika:pass@127.0.0.1:5432/seika \
-  -e SEIKA_JWT_SECRET=0123456789abcdef0123456789abcdef \
-  -e SEIKA_STORAGE_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef \
-  -e LIVEKIT_API_SECRET=0123456789abcdef0123456789abcdef \
+  -e DATABASE_URL=postgres://127.0.0.1:5432/seika \
+  -e SEIKA_JWT_SECRET \
+  -e SEIKA_STORAGE_KEY \
+  -e LIVEKIT_API_SECRET \
   "$IMAGE" --check-config)"
 test "$CONFIG_OUT" = "config ok"
 

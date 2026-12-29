@@ -2,7 +2,10 @@
 FROM ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd AS builder
 
 ENV DEBIAN_FRONTEND=noninteractive
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN --mount=type=bind,source=packaging/image/ubuntu.txt,target=/tmp/ubuntu.txt \
+    apt-get -o Acquire::Retries=3 --error-on=any update \
+    && apt-get -y --no-install-recommends upgrade \
+    && apt-get install -y --no-install-recommends \
     build-essential \
     ca-certificates \
     cargo \
@@ -20,7 +23,10 @@ RUN cargo build --release --locked
 FROM ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd AS runtime
 
 ENV DEBIAN_FRONTEND=noninteractive
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN --mount=type=bind,source=packaging/image/ubuntu.txt,target=/tmp/ubuntu.txt \
+    apt-get -o Acquire::Retries=3 --error-on=any update \
+    && apt-get -y --no-install-recommends upgrade \
+    && apt-get install -y --no-install-recommends \
     ca-certificates \
     tzdata \
     && rm -rf /var/lib/apt/lists/* \

@@ -1,0 +1,1 @@
+Ubuntu package refresh input managed by the shared image workflow.

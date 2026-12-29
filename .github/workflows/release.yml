@@ -23,6 +23,7 @@ permissions:
 
 jobs:
   release:
+    if: github.ref == 'refs/heads/main'
     uses: yrmuq/.github/.github/workflows/docker-release.yml@main
     permissions:
       contents: write
@@ -30,7 +31,17 @@ jobs:
       pull-requests: read
       packages: write
     with:
+      ubuntu_updates: true
       bump: ${{ github.event_name == 'schedule' && 'patch' || inputs.bump }}
       fixes_only: ${{ inputs.fixes_only || false }}
     secrets:
-      RELEASE_PUSH_TOKEN: ${{ secrets.SEIKA_RELEASE_TOKEN }}
+      RELEASE_PUSH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  sync_dev:
+    needs: release
+    permissions:
+      contents: write
+      actions: write
+    uses: yrmuq/.github/.github/workflows/sync-dev.yml@main
+    with:
+      release: true

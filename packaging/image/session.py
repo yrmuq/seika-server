@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import json
 import os
+from pathlib import Path
 import secrets
 import struct
 import time
@@ -43,8 +44,18 @@ def sign_in(base, username, password, register=False):
                                        "code": f"{code:06d}"}, base=base)
 
 
+version = Path("VERSION").read_text().strip()
+assert request("health")["version"] == version
+channel = "dev" if "-dev." in version else "stable"
+with urllib.request.urlopen(f"http://127.0.0.1:{os.environ['ADMIN_PORT']}/", timeout=15) as page:
+    html = page.read().decode()
+assert f'data-channel="{channel}"' in html
+suffix = " dev" if channel == "dev" else ""
+assert f"<title>Seika Admin{suffix}</title>" in html
+
 user = sign_in(PUBLIC, "smoke-" + secrets.token_hex(5), secrets.token_hex(18), True)
 root = sign_in(ADMIN, "root", os.environ["SEIKA_ROOT_PASSWORD"])["access_token"]
+assert request("overview", token=root, base=ADMIN)["version"] == version
 session = request("auth/refresh", {"refresh_token": user["refresh_token"]})
 token = session["access_token"]
 group = request("chats/group", {"name": "Я" * 80, "governance_mode": "owner"}, token)

@@ -19,7 +19,7 @@ start_db() {
     docker run -d --name "$name-db" --network "$name" -p 127.0.0.1::5432 \
         -e POSTGRES_PASSWORD -e POSTGRES_USER=seika -e POSTGRES_DB=seika \
         -v "$volume:/var/lib/postgresql" "$pg" >/dev/null
-    for attempt in {1..60}; do
+    for _ in {1..60}; do
         if docker exec "$name-db" pg_isready -h 127.0.0.1 -U seika -d seika >/dev/null; then return; fi
         sleep 1
     done

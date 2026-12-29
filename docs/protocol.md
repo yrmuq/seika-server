@@ -48,8 +48,49 @@ Creating a bot or calling `POST /api/v1/bots/:id/reroll-token` as its owner retu
 
 **Upgrade from the two-key format** — Migration 0009 revokes both previous credentials and preserves bots, chats and messages. Open each existing bot profile and issue a token before enabling the integration. A blank `token_prefix` means the bot cannot accept API requests yet.
 
-- **n8n to Seika** — Use HTTP Request with Bearer authentication. POST JSON (or `multipart/form-data` when uploading files) such as `{"title":"Hello","body":"World"}` to the bot's `webhook_path` on your Seika host. Omit `chat` for the owner's direct chat. The response contains the message `id`.
-- **Message formatting in `body`** — Clients render Markdown (raw HTML is disabled) plus `[spoiler]...[/spoiler]`, `[spoiler="Title"]...[/spoiler]`, `[box]...[/box]` (single-line copyable raw text field: newlines become spaces, overflows scroll horizontally with a soft right-edge fade before the buttons and allow partial selection), and `[box]...[/hide]` (same field masked until revealed; scrolling and selection activate only when revealed).
+### Bot messages
+
+Use the full credential as a Bearer token in the HTTP Request node in `n8n`. Choose `POST` and use the bot's `webhook_path` on your Seika host. Rotation immediately revokes the old token. A bot can post to an existing chat only while it belongs to that chat. Omit `chat` to post to the owner's direct conversation with the bot.
+
+Choose JSON for a text or link notification. For example, a deployment can send the following payload.
+
+```json
+{
+  "title": "Deployment finished",
+  "body": "Version **1.2.3** is live.\n[spoiler=\"Logs\"]All checks passed.[/spoiler]",
+  "priority": "high",
+  "collapse": "deploy-prod",
+  "buttons": [
+    { "sign": "Open release", "url": "https://example.org/releases/1.2.3" }
+  ]
+}
+```
+
+| Field | Constraints |
+|---|---|
+| `title` | Required. Use 1 to 256 characters after trimming. |
+| `body` | Up to 16,000 UTF-8 bytes after trimming. |
+| `chat`, `reply` | Optional UUIDs of the target chat and a message in that chat. |
+| `client_id` | Optional UUIDv7 for [safe retries](#retries-and-delivery). |
+| `attachments` | Up to 16 file IDs or uploaded files in total. |
+| `image_url`, `image_file` | Supply an HTTP(S) URL or a file. Use either an upload or a UUID for `image_file`. |
+| `buttons` | Up to 16 links, each with a `sign` of 1 to 64 characters and a `url`. Use a JSON string for this field in multipart requests. |
+| `priority` | `silent`, `normal` (default), `high` or `critical`. Only owner-authorized critical notifications can bypass muting. |
+| `collapse` | The server keeps the first 64 characters of the notification grouping key. |
+
+Image and button URLs must use HTTP or HTTPS, contain no credentials and fit within 2,048 bytes. Clients may block external images.
+
+Choose Form-Data for uploads. This example sends a poster image and an attachment in the same request.
+
+```bash
+curl --fail-with-body "https://${SEIKA_DOMAIN}/api/v1/webhooks/bot/${BOT_USERNAME}" \
+  -H "Authorization: Bearer ${BOT_TOKEN}" \
+  -F "title=Backup report" \
+  -F "image_file=@poster.png" \
+  -F "attachments=@backup.log"
+```
+
+Clients render Markdown (raw HTML is disabled) plus `[spoiler]...[/spoiler]`, `[spoiler="Title"]...[/spoiler]`, `[box]...[/box]` (single-line copyable raw text field: newlines become spaces, overflows scroll horizontally with a soft right-edge fade before the buttons and allow partial selection), and `[box]...[/hide]` (same field masked until revealed; scrolling and selection activate only when revealed).
 
 ## WebSocket (`/api/v1/ws?token=<access_token>`)
 

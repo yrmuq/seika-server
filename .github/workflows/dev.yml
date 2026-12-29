@@ -15,18 +15,12 @@ on:
       - .trivyignore.yaml
       - renovate.json
 
-permissions:
-  contents: read
-  packages: write
+permissions: {}
 
 jobs:
   dev:
-    uses: yrmuq/.github/.github/workflows/docker.yml@main
     permissions:
-      contents: read
+      contents: write
+      actions: read
       packages: write
-    with:
-      mode: dev
-      source: ${{ github.sha }}
-      revision: main
-      version: dev
+    uses: yrmuq/.github/.github/workflows/docker-dev.yml@main

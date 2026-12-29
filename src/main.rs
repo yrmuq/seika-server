@@ -49,7 +49,7 @@ async fn main() {
                 return;
             }
             Err(e) => {
-                eprintln!("config error: {e}");
+                eprintln!("[SEIKA-SRV-9006] config error: {e}");
                 std::process::exit(1);
             }
         }
@@ -58,21 +58,21 @@ async fn main() {
     let config = match Config::from_env() {
         Ok(c) => Arc::new(c),
         Err(e) => {
-            tracing::error!(error = %e, "invalid server configuration");
+            tracing::error!(code = "SEIKA-SRV-9006", error = %e, "invalid server configuration");
             std::process::exit(1);
         }
     };
 
     let storage = Storage::new(config.storage_mode.clone(), config.storage_key);
     if let Err(e) = storage.ensure_ready().await {
-        tracing::error!(error = %e.message, "storage initialization failed");
+        tracing::error!(code = "SEIKA-SRV-9007", error = %e.message, "storage initialization failed");
         std::process::exit(1);
     }
 
     let db = match db::connect_and_migrate(&config).await {
         Ok(pool) => pool,
         Err(e) => {
-            tracing::error!(error = %e, "database initialization failed");
+            tracing::error!(code = "SEIKA-SRV-9008", error = %e, "database initialization failed");
             std::process::exit(1);
         }
     };
@@ -121,7 +121,7 @@ async fn main() {
             tokio::select! {
                 _=tick.tick()=>cleanup_expired_files(&storage).await,
                 _=sweep.tick()=>{
-                    if let Err(e)=sweep_unused(&storage.db).await{tracing::warn!(error=%e,"Cleanup deferred");}
+                    if let Err(e)=sweep_unused(&storage.db).await{tracing::warn!(code="SEIKA-SRV-9013",error=%e,"Cleanup deferred");}
                 }
             }
         }
@@ -132,10 +132,10 @@ async fn main() {
 
     let public_listener = TcpListener::bind(config.public_bind)
         .await
-        .expect("failed to bind PUBLIC_BIND_ADDR");
+        .expect("[SEIKA-SRV-9009] failed to bind PUBLIC_BIND_ADDR");
     let admin_listener = TcpListener::bind(config.admin_bind)
         .await
-        .expect("failed to bind ADMIN_BIND_ADDR");
+        .expect("[SEIKA-SRV-9010] failed to bind ADMIN_BIND_ADDR");
 
     tracing::info!(
         public_addr = %config.public_bind,
@@ -165,7 +165,7 @@ async fn main() {
         }
     };
     if let Err(e) = result {
-        tracing::error!(error = %e, "server error");
+        tracing::error!(code = "SEIKA-SRV-9011", error = %e, "server error");
         std::process::exit(1);
     }
 }
@@ -246,7 +246,8 @@ async fn shutdown_signal() {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
-        let mut term = signal(SignalKind::terminate()).expect("install SIGTERM listener");
+        let mut term =
+            signal(SignalKind::terminate()).expect("[SEIKA-SRV-9012] install SIGTERM listener");
         tokio::select! {
             _=term.recv()=>{},
             _=tokio::signal::ctrl_c()=>{},

@@ -176,7 +176,7 @@ impl Job {
             Ok(Some(delivery)) => {
                 let limit = Duration::from_secs(delivery.ttl.min(17) as u64);
                 tokio::time::timeout(limit, push.deliver(&delivery)).await.unwrap_or_else(|_| {
-                    tracing::warn!(transport=%delivery.transport, "[SEIKA-SRV-6004] Push delivery timed out");
+                    tracing::warn!(transport=%delivery.transport, "[SEIKA-SRV-6007] Push delivery timed out");
                     Outcome::Retry(0)
                 })
             }

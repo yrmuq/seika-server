@@ -1,9 +1,12 @@
 # Lore
 
+## Protected Areas
+
+- Ask for explicit approval before adding a SQL migration. Existing databases may already have the earlier migration checksums.
+
 ## Required Behavior
 
 - Compute last_message_is_mine per viewer from the same visible message as the chat preview. Calls and empty chats never get delivery marks.
-
 - Check optional mobile edit and clear timestamps under the chat lock after resolving existing send receipts. Repeated group requests with one client ID must not create duplicates.
 - Reserve optional client UUIDv7 message receipts atomically with the message. Preserve acknowledgements across deletion without exposing cleared content.
 - Bind challenges and access tokens to the refresh session. Rotate its token in place, remove push registrations and end sessions on credential resets.
@@ -13,8 +16,7 @@
 - Use the bot, chat and optional client UUIDv7 together for retries. Preserve the acknowledgement after post deletion without duplicating its content.
 - Keep the current device in a call until a replacement confirms its connection. Preserve closed anonymous time spans when removing the account so conversation duration remains accurate.
 - Only current members’ ballots from their current membership count toward a vote. Recheck majorities after departures and at expiry.
-
-- All database primary keys use UUIDv7 and all file or avatar references store relative storage keys rather than URLs or domains, so changing `SEIKA_DOMAIN` in `.env` never invalidates stored users, chats, files, bots, or TOTP secrets.
+- Use UUIDv7 for new entities and relative object keys for uploads and avatars so storage references survive a change of public host.
 - Every server user and the sole `root` administrator must enroll and verify TOTP (RFC 6238); TOTP secrets are domain-independent so 2FA survives domain changes.
 - Admin routes and the admin web UI bind only to the isolated `ADMIN_BIND_ADDR` listener by default; public subdomain routing is opt-in through `.env` and Caddy.
 - Show admin activity by local calendar day for 7 or 14 days. Use only returned audit entries and disclose the 100-entry limit when reached.
@@ -23,8 +25,8 @@
 - A single token authorizes inbound bot posts. Rotation revokes the old token. Keep bots with no token inactive until the owner issues one.
 - Communist groups forbid direct member/bot edits, renames, and avatar changes: add/remove requires strictly >50% of all current group members, name/avatar votes allow members to submit competing options and pick the plurality winner at expiry, and new non-founder members wait `VOTE_MIN_MEMBERSHIP_HOURS` before initiating votes.
 - Owner-mode group creators cannot leave without either transferring ownership to a member active within `OWNER_TRANSFER_ACTIVE_DAYS`, converting the group to communist mode, or deleting the group when they are the sole remaining member.
-- Every `Dockerfile` stage must use a SHA256-pinned `ubuntu:26.04` image to satisfy central `yrmuq/.github` policy.
-- Always ask the user before adding any new SQL migration.
+- Preserve the original storage keys for the stable admin panel. Separate the development panel’s browser preferences and login session, even when both builds use the same origin at different times.
+- Keep the package refresh input mounted at the package installation step of both image stages. A stable release can require Ubuntu package updates without a change to the base image digest.
 - Connection-aware clients confirm media sessions after LiveKit connects. Count only overlapping participation in conversation duration so ringing and reconnect gaps do not inflate it.
 - One call occupies one message at its original start time. Update it in place so later chat messages keep their position and sidebar preview.
 - Keep the reply target ID when the original disappears so clients can distinguish a deleted quote from a standalone message.

@@ -1,5 +1,8 @@
+const isDev = document.documentElement.dataset.channel === "dev";
+const preference = (key) => (isDev ? "seika_admin_dev_" : "seika_admin_") + key;
+
 const state = {
-  token: sessionStorage.getItem("seika_admin_token") || "",
+  token: sessionStorage.getItem(preference("token")) || "",
   challengeToken: "",
   activeTab: "overview",
   revision: 0,
@@ -51,7 +54,8 @@ function labelControl(el) {
 
 function applyTranslations() {
   for (const el of document.querySelectorAll("[data-label],[data-placeholder]")) labelControl(el);
-  document.title = t(1) || "Seika Admin";
+  document.title = (t(1) || "Seika Admin") + (isDev ? " dev" : "");
+  byId("menu-title").textContent = document.title;
   byId("invite-hours").placeholder = t(42);
   for (const el of document.querySelectorAll("[data-i18n]")) {
     const id = Number(el.dataset.i18n);
@@ -60,22 +64,31 @@ function applyTranslations() {
   }
 }
 
+let languageRevision = 0;
+
+async function readCatalog(name) {
+  const response = await fetch("/admin/languages/" + name + ".ini");
+  if (!response.ok) throw new RequestError();
+  return parseIni(await response.text());
+}
+
 async function loadLanguage(choice) {
-  localStorage.setItem("seika_admin_lang", choice);
-  const enRes = await fetch("/admin/languages/English.ini");
-  state.en = enRes.ok ? parseIni(await enRes.text()) : {};
-  let resolved = choice;
-  if (choice === "auto") {
-    resolved = (navigator.language || "en").toLowerCase().startsWith("ru") ? "ru" : "en";
+  const revision = ++languageRevision;
+  localStorage.setItem(preference("lang"), choice);
+  const russian = choice === "ru" || (choice === "auto" && /^ru(?:-|_|$)/i.test(navigator.language));
+  let current;
+  try {
+    if (!state.en[1]) state.en = await readCatalog("English");
+    current = russian ? await readCatalog("Russian") : state.en;
+  } catch {
+    if (revision !== languageRevision) return;
+    current = state.en;
+    showAlert("[SEIKA-ADMIN-1003] " + (state.en[153] || "Could not load the language file."));
+    if (!state.en[1]) return;
   }
-  if (resolved === "ru") {
-    const ruRes = await fetch("/admin/languages/Russian.ini");
-    state.current = ruRes.ok ? parseIni(await ruRes.text()) : state.en;
-    document.documentElement.lang = "ru";
-  } else {
-    state.current = state.en;
-    document.documentElement.lang = "en";
-  }
+  if (revision !== languageRevision) return;
+  state.current = current;
+  document.documentElement.lang = current === state.en ? "en" : "ru";
   applyTranslations();
   if (state.token) {
     setSignedIn(true);
@@ -96,7 +109,7 @@ function applyTheme(theme) {
   if (!themeSelect.value) themeSelect.value = "system";
   document.documentElement.dataset.theme = themeSelect.value;
   updateThemeIcon();
-  localStorage.setItem("seika_admin_theme", themeSelect.value);
+  localStorage.setItem(preference("theme"), themeSelect.value);
 }
 
 function showAlert(msg) {
@@ -122,6 +135,20 @@ function handle(action) {
   };
 }
 
+function apiMessage(data, statusText) {
+  if (document.documentElement.lang === "en") return data.message || statusText;
+  const code = {
+    "SEIKA-SRV-1001": 154, "SEIKA-SRV-1002": 155, "SEIKA-SRV-1005": 156,
+    "SEIKA-SRV-1006": 157, "SEIKA-SRV-1007": 158, "SEIKA-SRV-1008": 159,
+    "SEIKA-SRV-1009": 100, "SEIKA-SRV-1010": 160, "SEIKA-SRV-1011": 61,
+    "SEIKA-SRV-2001": 161, "SEIKA-SRV-2002": 162, "SEIKA-SRV-2003": 163,
+    "SEIKA-SRV-9001": 164, "SEIKA-SRV-9002": 165,
+  }[data.code];
+  if (code === 164 && data.message?.startsWith("Username ")) return t(166);
+  if (code === 164 && data.message?.startsWith("Password ")) return t(167);
+  return t(code || 168) || data.message || statusText;
+}
+
 async function api(path, options = {}) {
   const headers = { "Content-Type": "application/json", ...(options.headers || {}) };
   if (state.token) headers["Authorization"] = `Bearer ${state.token}`;
@@ -130,7 +157,7 @@ async function api(path, options = {}) {
   try {
     res = await fetch(path, { ...options, headers });
   } catch (error) {
-    if (token === state.token && !options.signal?.aborted) showAlert(t(90));
+    if (token === state.token && !options.signal?.aborted) showAlert("[SEIKA-ADMIN-1001] " + t(90));
     throw new RequestError(t(90), { cause: error });
   }
   const data = await res.json().catch(() => ({}));
@@ -139,7 +166,7 @@ async function api(path, options = {}) {
     if (res.status === 401 && state.token) {
       logout();
     }
-    const errText = t(56, { code: data.code || res.status, message: data.message || res.statusText });
+    const errText = t(56, { code: data.code || res.status, message: apiMessage(data, res.statusText) });
     showAlert(errText);
     throw new RequestError(errText);
   }
@@ -183,7 +210,7 @@ function logout() {
   }
   for (const tbody of document.querySelectorAll("tbody")) tbody.replaceChildren();
   clearCredentials();
-  sessionStorage.removeItem("seika_admin_token");
+  sessionStorage.removeItem(preference("token"));
   document.getElementById("login-form").classList.remove("hidden");
   document.getElementById("totp-form").classList.add("hidden");
   setSignedIn(false);
@@ -687,7 +714,7 @@ document.getElementById("totp-form").addEventListener("submit", handle(async (e)
   }
   clearCredentials();
   state.token = data.access_token;
-  sessionStorage.setItem("seika_admin_token", state.token);
+  sessionStorage.setItem(preference("token"), state.token);
   updateAccount(data.user);
   setSignedIn(true);
   await refreshActiveTab();
@@ -737,7 +764,7 @@ function copyCode(button, source) {
       btn.textContent = t(41);
       setTimeout(() => { btn.textContent = t(40); }, 1500);
     } catch {
-      showAlert(t(113));
+      showAlert("[SEIKA-ADMIN-1002] " + t(113));
     }
   });
 }
@@ -773,7 +800,7 @@ function showTab(name) {
 
 function setupNavigation() {
   const grip = byId("resize");
-  const widthKey = "seika_admin_width";
+  const widthKey = preference("width");
   const menu = byId("btn-menu");
   let preferredWidth = Number(localStorage.getItem(widthKey)) || 300;
   const maxWidth = () => Math.max(212, Math.min(332, Math.floor(document.documentElement.clientWidth * .92)));
@@ -856,9 +883,12 @@ const langSelect = document.getElementById("lang-select");
 const themeSelect = document.getElementById("theme-select");
 langSelect.addEventListener("change", handle(() => loadLanguage(langSelect.value)));
 themeSelect.addEventListener("change", () => applyTheme(themeSelect.value));
+window.addEventListener("languagechange", handle(() => {
+  if (langSelect.value === "auto") return loadLanguage("auto");
+}));
 
-applyTheme(localStorage.getItem("seika_admin_theme") || "system");
+applyTheme(localStorage.getItem(preference("theme")) || "system");
 
-const savedLang = localStorage.getItem("seika_admin_lang") || "auto";
+const savedLang = localStorage.getItem(preference("lang")) || "auto";
 langSelect.value = savedLang;
 handle(() => loadLanguage(savedLang))();
