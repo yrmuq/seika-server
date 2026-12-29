@@ -156,3 +156,34 @@ fn security_guard_lockout_and_rate_limit() {
     guard.clear_failures("alice");
     assert!(guard.check_not_locked("alice").is_ok());
 }
+
+#[test]
+fn protocol_names_match_live_events() {
+    let protocol = std::fs::read_to_string("docs/protocol.md").unwrap();
+    let events = protocol
+        .split_once("## WebSocket")
+        .unwrap()
+        .1
+        .split_once("## Isolated Admin")
+        .unwrap()
+        .0;
+    for name in [
+        "presence.changed",
+        "profile.updated",
+        "chat.read",
+        "chat.typing",
+        "chat.preferences",
+        "call.answered",
+        "call.stop_screen",
+        "message.created",
+        "message.updated",
+        "message.deleted",
+        "sync.required",
+    ] {
+        assert!(
+            events.contains(&format!("`{name}`")),
+            "Missing event {name}"
+        );
+    }
+    assert!(!events.contains("presence.updated"));
+}

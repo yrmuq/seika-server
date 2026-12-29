@@ -6,7 +6,12 @@
 
 - Reserve optional client UUIDv7 message receipts atomically with the message. Preserve acknowledgements across deletion without exposing cleared content.
 - Bind challenges and access tokens to the refresh session. Rotate its token in place, remove push registrations and end sessions on credential resets.
-- Preserve standalone private uploads. Reclaim unreferenced chat uploads after seven days and schedule deleted chats’ files for retryable removal.
+- Preserve standalone private uploads while their owner exists. Queue orphaned private files and avatars when deleting the account. Reclaim unreferenced chat uploads after seven days and schedule deleted chats’ files for retryable removal.
+- Serialize timeline writes on the chat before assigning IDs and timestamps. Bound reads and personal clears by committed messages so they cannot swallow an in-flight send.
+- Lock referenced files in ID order and recheck references after locking so deleting one post cannot expire an attachment still in use.
+- Use the bot, chat and optional client UUIDv7 together for retries. Preserve the acknowledgement after post deletion without duplicating its content.
+- Keep the current device in a call until a replacement confirms its connection. Preserve closed anonymous time spans when removing the account so conversation duration remains accurate.
+- Only current members’ ballots from their current membership count toward a vote. Recheck majorities after departures and at expiry.
 
 - All database primary keys use UUIDv7 and all file or avatar references store relative storage keys rather than URLs or domains, so changing `SEIKA_DOMAIN` in `.env` never invalidates stored users, chats, files, bots, or TOTP secrets.
 - Every server user and the sole `root` administrator must enroll and verify TOTP (RFC 6238); TOTP secrets are domain-independent so 2FA survives domain changes.
@@ -23,7 +28,7 @@
 - One call occupies one message at its original start time. Update it in place so later chat messages keep their position and sidebar preview.
 - Keep the reply target ID when the original disappears so clients can distinguish a deleted quote from a standalone message.
 - A bot owner can delete visible bot posts only in their own direct chat with that bot. Only human authors can edit their own messages. Keep files referenced by any remaining attachment or inline image.
-- Suppress message notifications on read rather than account presence. An idle desktop can stay online while its owner uses another device.
+- Schedule notifications with the original write and recheck registration, content, mute and read state at delivery. An idle desktop can stay online while its owner uses another device.
 - Require an explicit gender choice for new users. Return the value only to the account owner and use grammatical forms for the last-seen status in direct chats.
 - Keep manual unread separate from `last_read_at` and filter cleared direct-chat history and quotes per viewer so marking unread or deleting a direct chat never alters the peer's read receipts or history.
 - Suppress both message pushes and call ringing/pushes while a chat is muted.

@@ -28,6 +28,7 @@ struct Target {
     kind: String,
     owner_id: Option<Uuid>,
     governance_mode: String,
+    visible_through: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 pub(super) async fn apply(
@@ -40,6 +41,10 @@ pub(super) async fn apply(
     let mut tx = state.db.begin().await?;
     let (action, left) = apply_locked(&mut tx, auth.id, &req.chat_ids, &req.action).await?;
     tx.commit().await?;
+    if !left.is_empty() {
+        let changed: Vec<_> = left.iter().map(|(chat, _)| *chat).collect();
+        super::votes::membership_changed(&state, &changed).await;
+    }
     for (chat, peers) in left {
         state
             .ws
@@ -71,12 +76,16 @@ async fn apply_locked(
         return Err(ApiError::validation("Select at least one chat"));
     }
     let rows = sqlx::query_as::<_, Target>(
-        "SELECT c.id,c.kind,c.owner_id,c.governance_mode FROM chats c
+        "SELECT c.id,c.kind,c.owner_id,c.governance_mode,
+            CASE WHEN $3 AND c.kind='direct' THEN
+              (SELECT max(created_at) FROM messages WHERE chat_id=c.id) END AS visible_through
+         FROM chats c
          JOIN chat_members m ON m.chat_id=c.id AND m.user_id=$1
          WHERE c.id=ANY($2) ORDER BY c.id FOR UPDATE OF c,m",
     )
     .bind(user)
     .bind(ids)
+    .bind(matches!(action, Action::Delete))
     .fetch_all(&mut *tx)
     .await?;
     if rows.len() != ids.len() {
@@ -141,8 +150,17 @@ async fn apply_locked(
             }
             for chat in rows {
                 if chat.kind == "direct" {
-                    sqlx::query("UPDATE chat_members SET manual_unread=FALSE,cleared_at=clock_timestamp(),hidden=TRUE
-                        WHERE user_id=$1 AND chat_id=$2").bind(user).bind(chat.id).execute(&mut *tx).await?;
+                    // The statement that locked the chat saw only already committed messages.
+                    sqlx::query(
+                        "UPDATE chat_members SET manual_unread=FALSE,
+                        cleared_at=GREATEST(cleared_at,$3,'epoch'::timestamptz),hidden=TRUE
+                        WHERE user_id=$1 AND chat_id=$2",
+                    )
+                    .bind(user)
+                    .bind(chat.id)
+                    .bind(chat.visible_through)
+                    .execute(&mut *tx)
+                    .await?;
                     continue;
                 }
                 let peers: Vec<Uuid> = sqlx::query_scalar(

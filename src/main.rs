@@ -17,6 +17,7 @@ mod tests;
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures_util::{FutureExt, StreamExt};
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
@@ -81,7 +82,7 @@ async fn main() {
         config.login_lockout_attempts,
         config.login_lockout_seconds,
     ));
-    let ws_hub = WsHub::new(config.redis_url.as_deref());
+    let ws_hub = WsHub::new(config.redis_url.as_deref(), db.clone());
     let push = PushDispatcher::new(config.ntfy_url.clone(), config.ntfy_token.clone());
 
     let state = AppState {
@@ -93,23 +94,36 @@ async fn main() {
         push,
     };
 
-    // Background worker: finalize expired communist votes + clean up expired files
-    let worker_state = state.clone();
+    tokio::spawn(state.push.clone().run(state.db.clone()));
+    let calls = state.clone();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(30));
+        loop {
+            tick.tick().await;
+            routes::calls::finalize_idle_solo_calls(&calls).await;
+        }
+    });
+    let votes = state.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(30));
+        loop {
+            tick.tick().await;
+            votes.guard.prune();
+            routes::votes::finalize_expired_votes(&votes).await;
+        }
+    });
+    let storage = state.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(30));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut sweep = tokio::time::interval(Duration::from_secs(3600));
         loop {
             tokio::select! {
-                _=tick.tick()=>{},
+                _=tick.tick()=>cleanup_expired_files(&storage).await,
                 _=sweep.tick()=>{
-                    if let Err(e)=sweep_unused(&worker_state.db).await{tracing::warn!(error=%e,"Cleanup deferred");}
-                    continue;
+                    if let Err(e)=sweep_unused(&storage.db).await{tracing::warn!(error=%e,"Cleanup deferred");}
                 }
             }
-            routes::votes::finalize_expired_votes(&worker_state).await;
-            routes::calls::finalize_idle_solo_calls(&worker_state).await;
-            worker_state.guard.prune();
-            cleanup_expired_files(&worker_state).await;
         }
     });
 
@@ -131,12 +145,26 @@ async fn main() {
         "seika-server listening"
     );
 
+    let shutdown = shutdown_signal().shared();
     let public_srv =
-        axum::serve(public_listener, public_app).with_graceful_shutdown(shutdown_signal());
-    let admin_srv =
-        axum::serve(admin_listener, admin_app).with_graceful_shutdown(shutdown_signal());
-
-    if let Err(e) = tokio::try_join!(public_srv, admin_srv) {
+        axum::serve(public_listener, public_app).with_graceful_shutdown(shutdown.clone());
+    let admin_srv = axum::serve(admin_listener, admin_app).with_graceful_shutdown(shutdown.clone());
+    let servers = async { tokio::try_join!(public_srv, admin_srv) };
+    tokio::pin!(servers);
+    let result = tokio::select! {
+        result=&mut servers=>result,
+        _=shutdown=>{
+            // Leave time for the container runtime to stop the process normally.
+            match tokio::time::timeout(Duration::from_secs(8),servers).await {
+                Ok(result)=>result,
+                Err(_)=> {
+                    tracing::warn!(code="SEIKA-SRV-9003","Shutdown grace period elapsed");
+                    return;
+                }
+            }
+        }
+    };
+    if let Err(e) = result {
         tracing::error!(error = %e, "server error");
         std::process::exit(1);
     }
@@ -168,32 +196,62 @@ async fn sweep_unused(db: &sqlx::PgPool) -> Result<(), sqlx::Error> {
 }
 
 async fn cleanup_expired_files(state: &AppState) {
-    let rows: Vec<(uuid::Uuid, String)> = match sqlx::query_as(
-        "SELECT id, storage_key FROM files WHERE expires_at IS NOT NULL AND expires_at <= NOW() ORDER BY expires_at LIMIT 100",
+    let ids: Vec<uuid::Uuid> = match sqlx::query_scalar(
+        "SELECT id FROM files WHERE expires_at<=NOW() ORDER BY expires_at LIMIT 100",
     )
     .fetch_all(&state.db)
     .await
     {
-        Ok(r) => r,
-        Err(_) => return,
-    };
-
-    for (id, key) in rows {
-        if let Err(e) = state.storage.delete(&key).await {
-            tracing::warn!(%id,code=e.code,"File deletion will be retried");
-            let _ = sqlx::query("UPDATE files SET expires_at=clock_timestamp() WHERE id=$1")
-                .bind(id)
-                .execute(&state.db)
-                .await;
-            continue;
+        Ok(ids) => ids,
+        Err(e) => {
+            tracing::warn!(code="SEIKA-SRV-3003",error=%e,"Cleanup deferred");
+            return;
         }
-        let _ = sqlx::query("DELETE FROM files WHERE id = $1")
+    };
+    futures_util::stream::iter(ids)
+        .for_each_concurrent(4, |id| async move {
+            if let Err(e) = delete_expired_file(state, id).await {
+                tracing::warn!(%id,code="SEIKA-SRV-3003",error=%e,"Cleanup deferred");
+            }
+        })
+        .await;
+}
+
+async fn delete_expired_file(state: &AppState, id: uuid::Uuid) -> Result<(), sqlx::Error> {
+    let mut tx = state.db.begin().await?;
+    // Only the configured lifetime may expire a referenced file. Reuse rejects expired rows.
+    let key: Option<String>=sqlx::query_scalar(
+        "SELECT storage_key FROM files WHERE id=$1 AND expires_at<=clock_timestamp() FOR UPDATE SKIP LOCKED"
+    ).bind(id).fetch_optional(&mut *tx).await?;
+    let Some(key) = key else { return Ok(()) };
+    if matches!(
+        tokio::time::timeout(Duration::from_secs(8), state.storage.delete(&key)).await,
+        Ok(Ok(()))
+    ) {
+        sqlx::query("DELETE FROM files WHERE id=$1")
             .bind(id)
-            .execute(&state.db)
-            .await;
+            .execute(&mut *tx)
+            .await?;
+    } else {
+        tracing::warn!(%id,code="SEIKA-SRV-3002","File deletion will be retried");
+        sqlx::query("UPDATE files SET expires_at=clock_timestamp() WHERE id=$1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
     }
+    tx.commit().await
 }
 
 async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate()).expect("install SIGTERM listener");
+        tokio::select! {
+            _=term.recv()=>{},
+            _=tokio::signal::ctrl_c()=>{},
+        }
+    }
+    #[cfg(not(unix))]
     let _ = tokio::signal::ctrl_c().await;
 }

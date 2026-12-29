@@ -21,8 +21,10 @@
 | `SEIKA-SRV-2006` | Vote is already closed, duplicate active vote exists, or invalid option submitted. |
 | `SEIKA-SRV-2007` | Direct mutation is forbidden in a communist-mode group; initiate a vote instead. |
 | `SEIKA-SRV-2008` | Three hours have elapsed since the author sent the message. |
+| `SEIKA-SRV-2009` | The other account in this direct chat was deleted. New messages and calls are unavailable. |
 | `SEIKA-SRV-3001` | Uploaded file or avatar exceeds `MAX_FILE_SIZE_MB` or has an unsupported format. |
 | `SEIKA-SRV-3002` | Storage backend read, write, encryption, or deletion failure. |
+| `SEIKA-SRV-3003` | Database access failed while selecting or retiring expired storage objects. Cleanup will retry. |
 | `SEIKA-SRV-4001` | Invalid or revoked bot webhook token. |
 | `SEIKA-SRV-4002` | Bot is not permitted to post in the target chat. |
 | `SEIKA-SRV-5001` | Call session error or LiveKit token generation failure. |
@@ -33,8 +35,13 @@
 | `SEIKA-SRV-6002` | Push installation lookup failed. |
 | `SEIKA-SRV-6003` | Firebase OAuth credential exchange failed. |
 | `SEIKA-SRV-6004` | Push delivery failed or returned a non-success status. |
+| `SEIKA-SRV-6005` | Unable to reserve pending push deliveries. |
+| `SEIKA-SRV-6006` | Unable to record a push result. The reservation will expire and delivery can repeat. |
 | `SEIKA-SRV-9001` | Validation error in request payload or query parameters. |
 | `SEIKA-SRV-9002` | Internal database or unexpected server error. |
+| `SEIKA-SRV-9003` | Pending requests exceeded the eight-second shutdown grace period. |
+| `SEIKA-SRV-9004` | Redis event publication failed. A targeted refresh is queued. |
+| `SEIKA-SRV-9005` | Redis subscription unavailable. Reconnection and refresh pending. |
 
 ## Deprecated
 

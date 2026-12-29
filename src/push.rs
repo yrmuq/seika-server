@@ -1,12 +1,15 @@
+use crate::routes::bots::plain_push_preview;
 use chrono::Utc;
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use reqwest::{Client, redirect::Policy};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::PgPool;
 use std::{sync::Arc, time::Duration};
 use tokio::sync::Mutex;
 use uuid::Uuid;
+
+mod queue;
+pub use queue::{queue_call, queue_message};
 
 #[derive(Deserialize)]
 struct Firebase {
@@ -66,22 +69,80 @@ pub struct PushDispatcher {
     distributors: Vec<url::Url>,
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct PushOptions<'a> {
-    pub priority: &'a str,
-    pub title: Option<&'a str>,
-    pub body: Option<&'a str>,
-    pub image_url: Option<&'a str>,
-    pub collapse: Option<&'a str>,
-    pub bypass_mute: bool,
-}
-
 #[derive(sqlx::FromRow)]
-struct DeviceRow {
-    id: Uuid,
+struct Delivery {
     transport: String,
     endpoint: String,
-    installation_id: Option<Uuid>,
+    installation: Uuid,
+    event: String,
+    chat_id: Uuid,
+    item_id: Uuid,
+    created_at: Option<chrono::DateTime<Utc>>,
+    priority: String,
+    collapse_key: Option<String>,
+    bypass_mute: bool,
+    ttl: i32,
+    sender: String,
+    bot: bool,
+    title: Option<String>,
+    body: Option<String>,
+    image_url: Option<String>,
+}
+
+#[derive(Debug, PartialEq)]
+enum Outcome {
+    Done,
+    Retry(i32),
+}
+
+impl Delivery {
+    fn preview(&self) -> (String, String) {
+        if self.event == "call.ringing" {
+            return (
+                "Incoming Seika Call".into(),
+                format!("{} is calling", self.sender),
+            );
+        }
+        let title = self.title.as_deref().unwrap_or_default();
+        let body = plain_push_preview(self.body.as_deref().unwrap_or_default(), title);
+        let heading = if self.bot && !title.is_empty() {
+            format!("{}: {}", self.sender, plain_push_preview(title, ""))
+        } else {
+            self.sender.clone()
+        };
+        (heading, body)
+    }
+
+    fn data(&self) -> Value {
+        let mut data =
+            json!({"event":self.event,"chat_id":self.chat_id,"installation":self.installation});
+        data[if self.event == "message.created" {
+            "message_id"
+        } else {
+            "call_id"
+        }] = json!(self.item_id);
+        if let Some(at) = self.created_at {
+            data["created_at"] = json!(at);
+        }
+        if self.priority != "normal" {
+            data["priority"] = json!(self.priority);
+        }
+        if self.bot {
+            let (title, body) = self.preview();
+            data["title"] = json!(title);
+            data["body"] = json!(body);
+            if let Some(img) = &self.image_url {
+                data["image_url"] = json!(img);
+            }
+        }
+        if self.bypass_mute {
+            data["bypass_mute"] = json!("true");
+        }
+        if let Some(k) = &self.collapse_key {
+            data["collapse"] = json!(k);
+        }
+        data
+    }
 }
 
 impl PushDispatcher {
@@ -159,110 +220,97 @@ impl PushDispatcher {
         }
     }
 
-    pub async fn notify_users(
-        &self,
-        pool: &PgPool,
-        users: &[Uuid],
-        event: &str,
-        chat: Uuid,
-        id: Uuid,
-        legacy: Option<(&str, &str)>,
-    ) {
-        self.notify_users_with(pool, users, event, chat, id, legacy, PushOptions::default())
-            .await;
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub async fn notify_users_with(
-        &self,
-        pool: &PgPool,
-        users: &[Uuid],
-        event: &str,
-        chat: Uuid,
-        id: Uuid,
-        legacy: Option<(&str, &str)>,
-        opts: PushOptions<'_>,
-    ) {
-        if users.is_empty() || opts.priority == "silent" {
-            return;
+    async fn deliver(&self, item: &Delivery) -> Outcome {
+        if !self.accepts(&item.transport, &item.endpoint) {
+            return Outcome::Done;
         }
-        let message = event == "message.created";
-        let critical = opts.priority == "critical";
-        let high = critical || opts.priority == "high";
-        if message && !critical {
-            tokio::time::sleep(Duration::from_millis(1300)).await;
-        }
-        let devices=sqlx::query_as::<_,DeviceRow>("SELECT d.id,d.transport,d.endpoint,d.installation_id FROM push_devices d
-            JOIN chat_members c ON c.user_id=d.user_id AND c.chat_id=$2
-            WHERE d.user_id=ANY($1) AND d.transport <> 'websocket'
-            AND (NOT $5 OR $6 OR c.muted_until BETWEEN 0 AND EXTRACT(EPOCH FROM NOW()))
-            AND (NOT $3 OR EXISTS (SELECT 1 FROM messages m WHERE m.chat_id=c.chat_id AND m.id=$4 AND (c.cleared_at IS NULL OR m.created_at>c.cleared_at) AND (c.last_read_at IS NULL OR c.last_read_at<m.created_at)))")
-            .bind(users).bind(chat).bind(message).bind(id).bind(message || event=="call.ringing").bind(opts.bypass_mute).fetch_all(pool).await;
-        let Ok(devices) = devices else {
-            tracing::warn!("[SEIKA-SRV-6002] Could not query push devices");
-            return;
+        let message = item.event == "message.created";
+        let critical = item.priority == "critical";
+        let high = critical || item.priority == "high";
+        let priority = if !message || high { "high" } else { "normal" };
+        let request = match item.transport.as_str() {
+            "ntfy" => {
+                let Some(base) = &self.ntfy_url else {
+                    return Outcome::Done;
+                };
+                if !message && item.event != "call.ringing" {
+                    return Outcome::Done;
+                }
+                let (title, body) = item.preview();
+                let ntfy_prio = if !message || critical {
+                    "5"
+                } else if high {
+                    "4"
+                } else {
+                    "3"
+                };
+                let mut r = self
+                    .http
+                    .post(format!("{}/{}", base.trim_end_matches('/'), item.endpoint))
+                    .header("Title", title.replace(char::is_control, " "))
+                    .header("Priority", ntfy_prio)
+                    .header("Tags", item.event.as_str())
+                    .body(format!("{body} (chat:{})", item.chat_id));
+                if let Some(img) = &item.image_url {
+                    r = r.header("Attach", img);
+                }
+                if let Some(t) = &self.ntfy_token {
+                    r = r.bearer_auth(t)
+                }
+                r
+            }
+            "unifiedpush" => self
+                .http
+                .post(&item.endpoint)
+                .header("TTL", item.ttl.to_string())
+                .header("Urgency", priority)
+                .header("Content-Type", "application/octet-stream")
+                .body(item.data().to_string()),
+            "firebase" => {
+                let Some(f) = &self.firebase else {
+                    return Outcome::Done;
+                };
+                let Some(token) = f.access_token(&self.http).await else {
+                    tracing::warn!("[SEIKA-SRV-6003] FCM authorization failed");
+                    return Outcome::Retry(0);
+                };
+                let mut android = json!({"priority":priority,"ttl":format!("{}s",item.ttl)});
+                if let Some(k) = &item.collapse_key {
+                    android["collapse_key"] = json!(k);
+                }
+                self.http.post(format!("https://fcm.googleapis.com/v1/projects/{}/messages:send",f.project_id))
+                    .bearer_auth(token)
+                    .json(&json!({"message":{"token":item.endpoint,"data":item.data(),"android":android}}))
+            }
+            _ => return Outcome::Done,
         };
-        use futures_util::{StreamExt, stream};
-        stream::iter(devices).for_each_concurrent(12,|device|async move{
-            if !self.accepts(&device.transport,&device.endpoint){return}
-            let mut data=json!({"event":event,"chat_id":chat,"installation":device.installation_id.unwrap_or(device.id)});
-            data[if message{"message_id"}else{"call_id"}]=json!(id);
-            if !opts.priority.is_empty() && opts.priority != "normal" {
-                data["priority"] = json!(opts.priority);
+        let response = request.send().await;
+        if response.as_ref().is_ok_and(|r| r.status().is_success()) {
+            return Outcome::Done;
+        }
+        tracing::warn!(transport=%item.transport,"[SEIKA-SRV-6004] Push delivery failed");
+        match response {
+            Ok(r)
+                if r.status().is_server_error()
+                    || matches!(r.status().as_u16(), 408 | 425 | 429) =>
+            {
+                let after = r
+                    .headers()
+                    .get("Retry-After")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.parse::<i32>().ok())
+                    .unwrap_or_default();
+                Outcome::Retry(after)
             }
-            if let Some(t) = opts.title {
-                data["title"] = json!(t);
-            }
-            if let Some(b) = opts.body {
-                data["body"] = json!(b);
-            }
-            if let Some(img) = opts.image_url {
-                data["image_url"] = json!(img);
-            }
-            if opts.bypass_mute {data["bypass_mute"]=json!("true");}
-            if let Some(k) = opts.collapse {
-                data["collapse"] = json!(k);
-            }
-            let priority = if !message || high { "high" } else { "normal" };
-            let ttl = if message { "86400" } else { "30" };
-            let req=match device.transport.as_str(){
-                "ntfy"=>{
-                    let Some((default_title,default_body))=legacy else{return};
-                    let Some(base)=&self.ntfy_url else{return};
-                    let title = opts.title.unwrap_or(default_title);
-                    let body = opts.body.unwrap_or(default_body);
-                    let ntfy_prio = if !message || critical {
-                        "5"
-                    } else if high {
-                        "4"
-                    } else {
-                        "3"
-                    };
-                    let mut r=self.http.post(format!("{}/{}",base.trim_end_matches('/'),device.endpoint))
-                        .header("Title",title).header("Priority",ntfy_prio).header("Tags",event).body(format!("{body} (chat:{chat})"));
-                    if let Some(img) = opts.image_url {
-                        r = r.header("Attach", img);
-                    }
-                    if let Some(t)=&self.ntfy_token {r=r.bearer_auth(t)}
-                    r
+            Ok(r) if r.status().as_u16() == 401 && item.transport == "firebase" => {
+                if let Some(f) = &self.firebase {
+                    *f.token.lock().await = None;
                 }
-                "unifiedpush"=>self.http.post(&device.endpoint).header("TTL",ttl).header("Urgency",priority).header("Content-Type","application/octet-stream").body(data.to_string()),
-                "firebase"=>{
-                    let Some(f)=&self.firebase else{return};
-                    let Some(token)=f.access_token(&self.http).await else {tracing::warn!("[SEIKA-SRV-6003] FCM authorization failed");return};
-                    let mut android = json!({"priority":priority,"ttl":format!("{ttl}s")});
-                    if let Some(k) = opts.collapse {
-                        android["collapse_key"] = json!(k);
-                    }
-                    self.http.post(format!("https://fcm.googleapis.com/v1/projects/{}/messages:send",f.project_id)).bearer_auth(token)
-                        .json(&json!({"message":{"token":device.endpoint,"data":data,"android":android}}))
-                }
-                _=>return
-            };
-            let res=req.send().await;
-            if let Ok(resp)=res && resp.status().is_success(){return}
-            tracing::warn!(transport=%device.transport,"[SEIKA-SRV-6004] Push delivery failed");
-        }).await;
+                Outcome::Retry(0)
+            }
+            Err(e) if !e.is_builder() => Outcome::Retry(0),
+            _ => Outcome::Done,
+        }
     }
 }
 

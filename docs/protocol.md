@@ -22,12 +22,21 @@ All identifiers are UUIDv7 strings. No domain names are persisted in database re
 - `POST /api/v1/chats/:id/members`, `DELETE /api/v1/chats/:id/members/:user_id`, `POST /api/v1/chats/:id/bots`, `DELETE /api/v1/chats/:id/bots/:bot_id` — Direct membership management (only `owner` mode).
 - `POST /api/v1/chats/:id/leave` — Leave group. In `owner` mode, creator must pass `action: "transfer"` (`new_owner_id`), `action: "convert_communist"`, or `action: "delete"` (if sole member).
 - `GET /api/v1/chats/:id/messages`, `POST /api/v1/chats/:id/messages` — Paginated history and message sending (`body`, `attachments`, `reply`, and validated `shares` group/bot cards).
+- `POST /api/v1/chats/:id/read?through=<message UUID>` advances the reader to a visible message in this chat. Without `through` it uses the newest committed message. The response includes `ok` and the confirmed timestamp `at`. Retain fractional seconds and dismiss notifications only up to this boundary.
+- A human direct chat with `peer_deleted: true` retains history. Posting or starting a call returns HTTP 410 (`SEIKA-SRV-2009`). Direct chats with bots remain writable.
 - `DELETE /api/v1/chats/:id/messages/:message_id` removes a visible message from server history and broadcasts `message.deleted`. Members can delete their own messages. Bot owners can also delete a bot post in their own direct chat with that bot. This grants no editing rights or group moderation privileges.
 - `GET /api/v1/chats/:id/votes`, `POST /api/v1/chats/:id/votes`, `POST /api/v1/votes/:id/options`, `POST /api/v1/votes/:id/cast` — Communist group voting (`add_member`, `remove_member`, `add_bot`, `remove_bot`, `change_name`, `change_avatar`, `change_privacy`).
 - `POST /api/v1/chats/:id/call/start`, `POST /api/v1/chats/:id/call/join`, `POST /api/v1/chats/:id/call/leave`, `GET /api/v1/chats/:id/call` — Skype-style group/DM calls with LiveKit token minting and E2EE room key coordination.
+- Connection-aware clients pass a fresh `connection` UUID when starting or joining and optionally a `call` UUID to pin an existing call. Confirm after media connects and refresh via `POST /api/v1/chats/:id/call/connected?call=…&connection=…`. Supply the same pair on leave. A second device has 90 seconds to confirm. Cancelling it preserves the first connection.
 - `GET /api/v1/bots` (`?q=...&include_public=true`), `POST /api/v1/bots`, `PATCH /api/v1/bots/:id`, `DELETE /api/v1/bots/:id`, `POST /api/v1/bots/:id/avatar`, `POST /api/v1/bots/:id/open`, `POST /api/v1/bots/:id/reroll-token` — User-owned and public bot discovery (`is_private` defaults to `true`), DM opening (including via `from_message_id` share card), and full DM cleanup on bot delete.
-- `POST /api/v1/webhooks/bot/:username_or_uuid` — Inbound bot webhook (`Authorization: Bearer <token>`) accepting JSON or `multipart/form-data` with required `title`, optional `body`, `chat`, `attachments` (UUID[] or file parts), `image_url`, `image_file` (UUID or file part), link `buttons` (`sign`, `url`), `reply`, `priority` (`silent` | `normal` | `high` | `critical`), and `collapse`. Returns `{ id, chat, title, body, attachments, image_url, image_file, buttons, reply, created_at, push_sent }`.
+- `POST /api/v1/webhooks/bot/:username_or_uuid` — Inbound bot webhook (`Authorization: Bearer <token>`) accepting JSON or `multipart/form-data` with required `title`, optional `client_id` (UUIDv7), `body`, `chat`, `attachments` (UUID[] or file parts), `image_url`, `image_file` (UUID or file part), link `buttons` (`sign`, `url`), `reply`, `priority` (`silent` | `normal` | `high` | `critical`), and `collapse`. Returns `{ id, chat, title, body, attachments, image_url, image_file, buttons, reply, created_at, push_queued, push_sent }`.
 - `PUT /api/v1/push/device` — Register client push preference (`websocket` | `ntfy` | `firebase`) and device token/topic.
+
+## Retries and delivery
+
+Send a new UUIDv7 in `client_id` for each distinct bot post. Reuse it for retries to the same bot and chat, in JSON or multipart requests. The server returns the original post, or `{ id, chat, removed: true }` if deleted. Without a key each request creates a post. Human sends also support `client_id`.
+
+`push_queued` indicates that a delivery was scheduled for at least one registered device. It does not confirm delivery. The queue survives restarts, checks the current preview, registration, mute and read state on each attempt and retries transient failures for up to 24 hours for messages or 30 seconds for calls. A delivery can repeat if the provider accepted it but the acknowledgement was lost. Deduplicate by message or call ID.
 
 ## Bot tokens
 
@@ -42,10 +51,11 @@ Creating a bot or calling `POST /api/v1/bots/:id/reroll-token` as its owner retu
 
 Server pushes JSON frames `{ "type": "...", "payload": { ... } }`:
 - `message.created`, `message.updated`, `message.deleted` (deleted message `id` and `chat_id`)
-- `chat.created`, `chat.updated`, `chat.member_joined`, `chat.member_left`, `chat.preferences`
+- `chat.created`, `chat.updated`, `chat.member_joined`, `chat.member_left`, `chat.preferences`, `chat.typing`, `chat.read` (only when the boundary advances, with `chat_id`, `user_id`, `at`)
 - `vote.created`, `vote.updated`, `vote.resolved`
-- `call.ringing`, `call.participant_joined`, `call.participant_left`, `call.ended`
-- `presence.updated`
+- `call.ringing`, `call.participant_joined`, `call.participant_left`, `call.answered`, `call.stop_screen`, `call.ended`
+- `presence.changed`, `profile.updated`
+- `sync.required` asks the client to reload the chat list and active history from the server after missed updates or account removal.
 
 ## Isolated Admin Listener (`/admin/api/v1/*`)
 
@@ -54,6 +64,7 @@ Bound to `ADMIN_BIND_ADDR` only by default; requires `root` JWT with verified TO
 - `GET/POST/PATCH/DELETE /admin/api/v1/users` (creation requires the same gender selection as registration)
 - `GET/POST/DELETE /admin/api/v1/invites`
 - `GET/DELETE /admin/api/v1/chats`, `GET/DELETE /admin/api/v1/bots`
+- Chats, bots and invites support `q` for a literal substring search and `limit` from 1 to 100. To fetch the next page, send `before` and `before_id` together using the last row's exact URL-encoded `created_at` and `id`. Results are sorted by both fields descending.
 - `GET /admin/api/v1/audit`
 - `GET /admin/languages/:file` — Serves `English.ini` / `Russian.ini`.
 

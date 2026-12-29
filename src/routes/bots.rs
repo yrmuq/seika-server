@@ -12,8 +12,6 @@ use uuid::Uuid;
 
 use crate::auth::generate_random_token;
 use crate::errors::{ApiError, ApiResult};
-use crate::push::PushOptions;
-use crate::routes::chats::chat_member_ids;
 use crate::routes::users::{detect_image_mime, read_avatar_upload, sanitize_filename};
 use crate::state::{AppState, AuthenticatedUser};
 use crate::webhooks::{BotButton, validate_buttons, validate_http_url};
@@ -107,7 +105,7 @@ struct ListBotsQuery {
 }
 
 pub(super) async fn has_shared_access(
-    db: &sqlx::PgPool,
+    db: impl sqlx::PgExecutor<'_>,
     user_id: Uuid,
     kind: &str,
     target_id: Uuid,
@@ -447,29 +445,33 @@ async fn update_bot(
 
 pub(super) struct RemovedBot {
     affected: Vec<(Uuid, Uuid)>,
-    avatar: Option<String>,
 }
 pub(super) async fn remove_bot(db: &mut sqlx::PgConnection, bot_id: Uuid) -> ApiResult<RemovedBot> {
-    let avatar = sqlx::query_scalar("SELECT avatar_key FROM bots WHERE id=$1 FOR UPDATE")
-        .bind(bot_id)
-        .fetch_optional(&mut *db)
-        .await?
-        .ok_or_else(|| ApiError::not_found("Bot not found"))?;
+    let avatar: Option<String> =
+        sqlx::query_scalar("SELECT avatar_key FROM bots WHERE id=$1 FOR UPDATE")
+            .bind(bot_id)
+            .fetch_optional(&mut *db)
+            .await?
+            .ok_or_else(|| ApiError::not_found("Bot not found"))?;
     let prefix = format!("bot:{bot_id}:%");
     let affected=sqlx::query_as("SELECT c.id,cm.user_id FROM chats c JOIN chat_members cm ON cm.chat_id=c.id WHERE c.direct_key LIKE $1")
         .bind(&prefix).fetch_all(&mut *db).await?;
-    let ids: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM chats WHERE direct_key LIKE $1")
-        .bind(&prefix)
-        .fetch_all(&mut *db)
-        .await?;
+    let ids: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM chats WHERE direct_key LIKE $1 ORDER BY id")
+            .bind(&prefix)
+            .fetch_all(&mut *db)
+            .await?;
     for id in ids {
         super::chats::delete_locked(db, id).await?;
+    }
+    if let Some(key) = avatar {
+        super::users::retire_avatar(db, &key).await?;
     }
     sqlx::query("DELETE FROM bots WHERE id=$1")
         .bind(bot_id)
         .execute(db)
         .await?;
-    Ok(RemovedBot { affected, avatar })
+    Ok(RemovedBot { affected })
 }
 
 pub(super) async fn notify_removed(state: &AppState, removed: RemovedBot) {
@@ -482,9 +484,6 @@ pub(super) async fn notify_removed(state: &AppState, removed: RemovedBot) {
                 serde_json::json!({"chat_ids":[chat_id],"action":"delete"}),
             )
             .await;
-    }
-    if let Some(key) = removed.avatar {
-        let _ = state.storage.delete(&key).await;
     }
 }
 
@@ -522,7 +521,7 @@ async fn upload_bot_avatar(
             .bind(bot_id)
             .fetch_optional(&state.db)
             .await?;
-    let (owner_id, old_key) = row.ok_or_else(|| ApiError::not_found("Bot not found"))?;
+    let (owner_id, _) = row.ok_or_else(|| ApiError::not_found("Bot not found"))?;
     if owner_id != auth.id && !auth.is_root {
         return Err(ApiError::forbidden(
             "Only the bot owner can update the bot avatar",
@@ -533,14 +532,26 @@ async fn upload_bot_avatar(
     let key = format!("avatars/bot-{bot_id}-{}.img", Uuid::now_v7());
     state.storage.put(&key, &bytes).await?;
 
-    sqlx::query("UPDATE bots SET avatar_key = $1, updated_at = NOW() WHERE id = $2")
+    let mut tx = state.db.begin().await?;
+    let old: Option<(Option<String>,)> =
+        sqlx::query_as("SELECT avatar_key FROM bots WHERE id=$1 FOR UPDATE")
+            .bind(bot_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some((old,)) = old else {
+        super::users::retire_avatar(&mut tx, &key).await?;
+        tx.commit().await?;
+        return Err(ApiError::not_found("Bot not found"));
+    };
+    sqlx::query("UPDATE bots SET avatar_key=$1,updated_at=clock_timestamp() WHERE id=$2")
         .bind(&key)
         .bind(bot_id)
-        .execute(&state.db)
+        .execute(&mut *tx)
         .await?;
-    if let Some(old) = old_key {
-        let _ = state.storage.delete(&old).await;
+    if let Some(old) = old {
+        super::users::retire_avatar(&mut tx, &old).await?;
     }
+    tx.commit().await?;
     Ok(Json(serde_json::json!({
         "avatar_url": format!("/api/v1/bots/{bot_id}/avatar")
     })))
@@ -680,6 +691,7 @@ async fn resolve_bot_chat(state: &AppState, bot: &AuthBot, chat: Option<Uuid>) -
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct InboundWebhookRequest {
+    client_id: Option<Uuid>,
     title: String,
     #[serde(default)]
     body: Option<String>,
@@ -788,7 +800,7 @@ pub(super) fn quote_preview(text: &str) -> String {
     plain_push_preview(text, "").chars().take(240).collect()
 }
 
-pub(super) fn plain_push_preview(body: &str, title: &str) -> String {
+pub(crate) fn plain_push_preview(body: &str, title: &str) -> String {
     let raw = if !body.trim().is_empty() {
         body
     } else if !title.trim().is_empty() {
@@ -874,7 +886,7 @@ async fn store_bot_file(
     bot_id: Uuid,
     chat_id: Uuid,
     upload: PendingUpload,
-) -> ApiResult<serde_json::Value> {
+) -> ApiResult<Uuid> {
     let file_id = Uuid::now_v7();
     let storage_key = format!("files/{file_id}");
     let size = upload.bytes.len();
@@ -905,17 +917,11 @@ async fn store_bot_file(
         return Err(e.into());
     }
 
-    Ok(serde_json::json!({
-        "id": file_id,
-        "filename": upload.filename,
-        "content_type": upload.content_type,
-        "size_bytes": size,
-        "url": format!("/api/v1/files/{file_id}"),
-    }))
+    Ok(file_id)
 }
 
 async fn load_bot_attachments(
-    db: &sqlx::PgPool,
+    db: &mut sqlx::PgConnection,
     bot_id: Uuid,
     chat_id: Uuid,
     ids: &[Uuid],
@@ -928,7 +934,7 @@ async fn load_bot_attachments(
          'size_bytes',size_bytes,'url','/api/v1/files/'||id::text)
          FROM files
          WHERE id = ANY($1) AND uploader_bot_id = $2 AND chat_id = $3
-           AND (expires_at IS NULL OR expires_at > NOW())
+           AND (expires_at IS NULL OR expires_at > clock_timestamp())
          ORDER BY array_position($1, id)",
     )
     .bind(ids)
@@ -945,7 +951,7 @@ async fn load_bot_attachments(
 }
 
 async fn verify_bot_image_file(
-    db: &sqlx::PgPool,
+    db: &mut sqlx::PgConnection,
     bot_id: Uuid,
     chat_id: Uuid,
     file_id: Uuid,
@@ -953,7 +959,7 @@ async fn verify_bot_image_file(
     let ok: Option<(Uuid,)> = sqlx::query_as(
         "SELECT id FROM files
          WHERE id = $1 AND uploader_bot_id = $2 AND chat_id = $3
-           AND (expires_at IS NULL OR expires_at > NOW())",
+           AND (expires_at IS NULL OR expires_at > clock_timestamp())",
     )
     .bind(file_id)
     .bind(bot_id)
@@ -976,6 +982,7 @@ async fn parse_multipart_webhook(
     Vec<PendingUpload>,
     Option<PendingUpload>,
 )> {
+    let mut client_id = None;
     let mut title: Option<String> = None;
     let mut body: Option<String> = None;
     let mut chat: Option<Uuid> = None;
@@ -998,6 +1005,16 @@ async fn parse_multipart_webhook(
     {
         let name = field.name().unwrap_or_default().to_owned();
         match name.as_str() {
+            "client_id" => {
+                let text = field
+                    .text()
+                    .await
+                    .map_err(|_| ApiError::validation("Invalid client_id field"))?;
+                client_id = Some(
+                    Uuid::parse_str(text.trim())
+                        .map_err(|_| ApiError::validation("Invalid client_id UUID"))?,
+                );
+            }
             "title" => {
                 title = Some(
                     field
@@ -1137,6 +1154,7 @@ async fn parse_multipart_webhook(
     }
 
     let req = InboundWebhookRequest {
+        client_id,
         title: title.ok_or_else(|| ApiError::validation("Missing required 'title' field"))?,
         body,
         chat,
@@ -1149,6 +1167,43 @@ async fn parse_multipart_webhook(
         collapse,
     };
     Ok((req, attachment_uploads, image_upload))
+}
+
+fn post_response(post: &serde_json::Value, queued: bool) -> serde_json::Value {
+    serde_json::json!({
+        "id":post["id"], "chat":post["chat_id"], "title":post["title"], "body":post["body"],
+        "attachments":post["attachments"], "image_url":post["image_url"], "image_file":post["image_file"],
+        "buttons":post["buttons"],"reply":post["reply"], "created_at":post["created_at"],
+        "push_queued":queued, "push_sent":if queued {None} else {Some(false)}
+    })
+}
+
+async fn accepted_post(
+    db: &mut sqlx::PgConnection,
+    bot: Uuid,
+    chat: Uuid,
+    key: Uuid,
+) -> ApiResult<Option<serde_json::Value>> {
+    #[derive(sqlx::FromRow)]
+    struct Receipt {
+        message_id: Uuid,
+        push_queued: bool,
+        post: Option<serde_json::Value>,
+        created_at: Option<chrono::DateTime<Utc>>,
+    }
+    let saved=sqlx::query_as::<_,Receipt>(
+        "SELECT r.message_id,r.push_queued,to_jsonb(m) AS post,m.created_at FROM bot_receipts r
+         LEFT JOIN messages m ON m.id=r.message_id AND m.chat_id=r.chat_id AND m.sender_bot_id=r.bot_id
+         WHERE r.bot_id=$1 AND r.chat_id=$2 AND r.client_id=$3"
+    ).bind(bot).bind(chat).bind(key).fetch_optional(db).await?;
+    Ok(saved.map(|receipt| match receipt.post {
+        Some(mut post) => {
+            // Match the history serializer even when PostgreSQL uses a different time zone.
+            post["created_at"] = serde_json::json!(receipt.created_at);
+            post_response(&post, receipt.push_queued)
+        }
+        None => serde_json::json!({"id":receipt.message_id,"chat":chat,"removed":true}),
+    }))
 }
 
 async fn inbound_bot_webhook(
@@ -1223,67 +1278,79 @@ async fn inbound_bot_webhook(
         .map(|s| s.chars().take(64).collect::<String>());
 
     let target_chat_id = resolve_bot_chat(&state, &bot, req.chat).await?;
-    let mut existing_attachments =
-        load_bot_attachments(&state.db, bot.id, target_chat_id, &req.attachments).await?;
-    if let Some(fid) = req.image_file {
-        verify_bot_image_file(&state.db, bot.id, target_chat_id, fid).await?;
-    }
-
-    let mut quote_json: Option<serde_json::Value> = None;
-    if let Some(target_reply) = req.reply {
-        let qrow: Option<(Option<String>, Option<String>, String, serde_json::Value)> =
-            sqlx::query_as(
-                "SELECT COALESCE(u.display_name, b.name, 'System'), m.title, m.body, m.attachments
-             FROM messages m
-             LEFT JOIN users u ON u.id = m.sender_user_id
-             LEFT JOIN bots b ON b.id = m.sender_bot_id
-             WHERE m.id = $1 AND m.chat_id = $2 AND m.call_history IS NULL",
-            )
-            .bind(target_reply)
-            .bind(target_chat_id)
-            .fetch_optional(&state.db)
-            .await?;
-        let (qname, qtitle, qbody, qatt) =
-            qrow.ok_or_else(|| ApiError::not_found("Original reply target not found"))?;
-        let qtext = if let Some(t) = qtitle.filter(|s| !s.trim().is_empty()) {
-            t
-        } else if !qbody.is_empty() {
-            qbody
-        } else if let Some(f) = qatt
-            .as_array()
-            .and_then(|a| a.first())
-            .and_then(|v| v.get("filename"))
-            .and_then(|v| v.as_str())
-        {
-            f.to_owned()
-        } else {
-            String::new()
-        };
-        quote_json = Some(serde_json::json!({
-            "name": qname.unwrap_or_else(|| "System".to_owned()),
-            "text": quote_preview(&qtext),
-        }));
-    }
-
-    for upload in attachment_uploads {
-        existing_attachments.push(store_bot_file(&state, bot.id, target_chat_id, upload).await?);
-    }
-    let image_file = match image_upload {
-        Some(upload) => {
-            let stored = store_bot_file(&state, bot.id, target_chat_id, upload).await?;
-            stored["id"].as_str().and_then(|s| Uuid::parse_str(s).ok())
+    if let Some(key) = req.client_id {
+        if key.get_version_num() != 7 {
+            return Err(ApiError::validation("client_id must be UUIDv7"));
         }
-        None => req.image_file,
+        if let Some(saved) =
+            accepted_post(&mut *state.db.acquire().await?, bot.id, target_chat_id, key).await?
+        {
+            return Ok(Json(saved));
+        }
+    }
+
+    // Stage uploads before taking the chat lock, then validate all references together.
+    let mut new_files = Vec::new();
+    for upload in attachment_uploads {
+        new_files.push(store_bot_file(&state, bot.id, target_chat_id, upload).await?);
+    }
+    let mut attachments = req.attachments;
+    attachments.extend_from_slice(&new_files);
+    let image_file = if let Some(upload) = image_upload {
+        let id = store_bot_file(&state, bot.id, target_chat_id, upload).await?;
+        new_files.push(id);
+        Some(id)
+    } else {
+        req.image_file
     };
 
-    let attachments_json = serde_json::Value::Array(existing_attachments);
+    let mut tx = state.db.begin().await?;
+    sqlx::query("SELECT id FROM bots WHERE id=$1 FOR KEY SHARE")
+        .bind(bot.id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(ApiError::invalid_bot_token)?;
+    super::chats::lock_sendable_chat(&mut tx, target_chat_id).await?;
+    sqlx::query("SELECT 1 FROM chat_bots WHERE chat_id=$1 AND bot_id=$2 FOR KEY SHARE")
+        .bind(target_chat_id)
+        .bind(bot.id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| ApiError::bot_forbidden("Bot no longer in chat"))?;
+    if let Some(key) = req.client_id
+        && let Some(saved) = accepted_post(&mut tx, bot.id, target_chat_id, key).await?
+    {
+        if !new_files.is_empty() {
+            sqlx::query("UPDATE files SET expires_at=clock_timestamp() WHERE id=ANY($1)")
+                .bind(&new_files)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        return Ok(Json(saved));
+    }
+    let mut all_files = attachments.clone();
+    all_files.extend(image_file);
+    super::chats::lock_files(&mut tx, target_chat_id, &all_files).await?;
+    let attachments_json = serde_json::Value::Array(
+        load_bot_attachments(&mut tx, bot.id, target_chat_id, &attachments).await?,
+    );
+    if let Some(fid) = image_file {
+        verify_bot_image_file(&mut tx, bot.id, target_chat_id, fid).await?;
+    }
+    if let Some(reply) = req.reply {
+        sqlx::query("SELECT id FROM messages WHERE id=$1 AND chat_id=$2 AND call_history IS NULL FOR KEY SHARE")
+            .bind(reply).bind(target_chat_id).fetch_optional(&mut *tx).await?
+            .ok_or_else(|| ApiError::not_found("Original reply target not found"))?;
+    }
     let buttons_json = serde_json::to_value(&buttons)
         .map_err(|_| ApiError::validation("Invalid buttons payload"))?;
 
     let msg_id = Uuid::now_v7();
+    let created = super::chats::next_message_time(&mut tx, target_chat_id).await?;
     sqlx::query(
-        "INSERT INTO messages (id, chat_id, sender_bot_id, title, body, attachments, image_url, image_file, buttons, reply)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+        "INSERT INTO messages (id, chat_id, sender_bot_id, title, body, attachments, image_url, image_file, buttons, reply, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11)",
     )
     .bind(msg_id)
     .bind(target_chat_id)
@@ -1295,87 +1362,39 @@ async fn inbound_bot_webhook(
     .bind(image_file)
     .bind(&buttons_json)
     .bind(req.reply)
-    .execute(&state.db)
+    .bind(created)
+    .execute(&mut *tx)
     .await?;
-
-    sqlx::query("UPDATE chats SET updated_at = NOW() WHERE id = $1")
-        .bind(target_chat_id)
-        .execute(&state.db)
-        .await?;
-
-    let now = Utc::now();
-    let ws_payload = serde_json::json!({
-        "id": msg_id,
-        "chat_id": target_chat_id,
-        "sender_user_id": null,
-        "sender_bot_id": bot.id,
-        "priority":priority,
-        "collapse":collapse,
-        "bypass_mute":priority=="critical" && bot.critical_push,
-        "sender_name": bot.name,
-        "title": title,
-        "body": body,
-        "attachments": attachments_json,
-        "image_url": image_url,
-        "image_file": image_file,
-        "buttons": buttons_json,
-        "shares": [],
-        "call_history": null,
-        "reply": req.reply,
-        "quote": quote_json,
-        "created_at": now,
-        "updated_at": now,
-        "edited_at": null,
-    });
-
-    let members = chat_member_ids(&state.db, target_chat_id).await?;
-    super::chat_actions::broadcast_message(&state, &members, "message.created", ws_payload).await?;
-
-    let push_queued = priority != "silent" && !members.is_empty();
-    if push_queued {
-        let push = state.push.clone();
-        let db = state.db.clone();
-        let push_title = format!("{}: {title}", bot.name);
-        let push_body = plain_push_preview(&body, &title);
-        let push_image_url = image_url.clone();
-        let priority_owned = priority.to_owned();
-        let collapse_owned = collapse.clone();
-        let bypass_mute = priority == "critical" && bot.critical_push;
-        tokio::spawn(async move {
-            push.notify_users_with(
-                &db,
-                &members,
-                "message.created",
-                target_chat_id,
-                msg_id,
-                Some((&push_title, &push_body)),
-                PushOptions {
-                    priority: &priority_owned,
-                    title: Some(&push_title),
-                    body: Some(&push_body),
-                    image_url: push_image_url.as_deref(),
-                    collapse: collapse_owned.as_deref(),
-                    bypass_mute,
-                },
-            )
-            .await;
-        });
+    let mut post = super::chats::message_json(&mut tx, target_chat_id, msg_id).await?;
+    post["priority"] = serde_json::json!(priority);
+    post["collapse"] = serde_json::json!(collapse);
+    post["bypass_mute"] = serde_json::json!(priority == "critical" && bot.critical_push);
+    let queued = crate::push::queue_message(
+        &mut tx,
+        target_chat_id,
+        msg_id,
+        priority,
+        collapse.as_deref(),
+    )
+    .await?;
+    if let Some(key) = req.client_id {
+        sqlx::query("INSERT INTO bot_receipts(bot_id,chat_id,client_id,message_id,push_queued) VALUES($1,$2,$3,$4,$5)")
+            .bind(bot.id).bind(target_chat_id).bind(key).bind(msg_id).bind(queued)
+            .execute(&mut *tx).await?;
     }
-
-    Ok(Json(serde_json::json!({
-        "id": msg_id,
-        "chat": target_chat_id,
-        "title": title,
-        "body": body,
-        "attachments": attachments_json,
-        "image_url": image_url,
-        "image_file": image_file,
-        "buttons": buttons_json,
-        "reply": req.reply,
-        "created_at": now,
-        "push_queued": push_queued,
-        "push_sent": if push_queued { None } else { Some(false) },
-    })))
+    let members: Vec<Uuid> =
+        sqlx::query_scalar("SELECT user_id FROM chat_members WHERE chat_id=$1")
+            .bind(target_chat_id)
+            .fetch_all(&mut *tx)
+            .await?;
+    tx.commit().await?;
+    let result = post_response(&post, queued);
+    if let Err(e) =
+        super::chat_actions::broadcast_message(&state, &members, "message.created", post).await
+    {
+        tracing::warn!(id=%msg_id,code=e.code,"Bot post stored but live update deferred");
+    }
+    Ok(Json(result))
 }
 
 #[cfg(test)]

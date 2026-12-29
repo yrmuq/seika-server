@@ -184,39 +184,6 @@ async fn create_vote(
     Path(chat_id): Path<Uuid>,
     Json(req): Json<CreateVoteRequest>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let chat_row: Option<(String, String)> =
-        sqlx::query_as("SELECT kind, governance_mode FROM chats WHERE id = $1")
-            .bind(chat_id)
-            .fetch_optional(&state.db)
-            .await?;
-    let (chat_kind, gov) = chat_row.ok_or_else(|| ApiError::not_found("Group not found"))?;
-    if chat_kind != "group" || gov != "communist" {
-        return Err(ApiError::invalid_governance(
-            "Votes are only available in communist-mode groups",
-        ));
-    }
-
-    let member_row: Option<(bool, chrono::DateTime<Utc>)> = sqlx::query_as(
-        "SELECT is_founder, joined_at FROM chat_members WHERE chat_id = $1 AND user_id = $2",
-    )
-    .bind(chat_id)
-    .bind(auth.id)
-    .fetch_optional(&state.db)
-    .await?;
-    let (is_founder, joined_at) =
-        member_row.ok_or_else(|| ApiError::forbidden("Not a member of this group"))?;
-
-    if !can_initiate_vote(
-        is_founder,
-        joined_at,
-        Utc::now(),
-        state.config.vote_min_membership_hours,
-    ) {
-        return Err(ApiError::vote_cooldown(
-            state.config.vote_min_membership_hours,
-        ));
-    }
-
     let kind = req.kind.trim().to_ascii_lowercase();
     if !matches!(
         kind.as_str(),
@@ -262,6 +229,39 @@ async fn create_vote(
     let expires_at = Utc::now() + Duration::hours(state.config.vote_duration_hours.max(1));
 
     let mut tx = state.db.begin().await?;
+    let chat_row: Option<(String, String)> =
+        sqlx::query_as("SELECT kind, governance_mode FROM chats WHERE id = $1 FOR UPDATE")
+            .bind(chat_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let (chat_kind, gov) = chat_row.ok_or_else(|| ApiError::not_found("Group not found"))?;
+    if chat_kind != "group" || gov != "communist" {
+        return Err(ApiError::invalid_governance(
+            "Votes are only available in communist-mode groups",
+        ));
+    }
+
+    let member_row: Option<(bool, chrono::DateTime<Utc>)> = sqlx::query_as(
+        "SELECT is_founder, joined_at FROM chat_members WHERE chat_id = $1 AND user_id = $2",
+    )
+    .bind(chat_id)
+    .bind(auth.id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let (is_founder, joined_at) =
+        member_row.ok_or_else(|| ApiError::forbidden("Not a member of this group"))?;
+
+    if !can_initiate_vote(
+        is_founder,
+        joined_at,
+        Utc::now(),
+        state.config.vote_min_membership_hours,
+    ) {
+        return Err(ApiError::vote_cooldown(
+            state.config.vote_min_membership_hours,
+        ));
+    }
+
     sqlx::query(
         "INSERT INTO group_votes (id, chat_id, kind, created_by, target_user_id, target_bot_id, target_private, expires_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
@@ -291,7 +291,7 @@ async fn create_vote(
         .execute(&mut *tx)
         .await?;
         sqlx::query(
-            "INSERT INTO group_vote_ballots (vote_id, user_id, option_id) VALUES ($1, $2, $3)",
+            "INSERT INTO group_vote_ballots (vote_id, user_id, option_id, cast_at) VALUES ($1, $2, $3, clock_timestamp())",
         )
         .bind(vote_id)
         .bind(auth.id)
@@ -304,7 +304,7 @@ async fn create_vote(
     ) {
         // Initiator automatically casts a yes vote
         sqlx::query(
-            "INSERT INTO group_vote_ballots (vote_id, user_id, approve) VALUES ($1, $2, TRUE)",
+            "INSERT INTO group_vote_ballots (vote_id, user_id, approve, cast_at) VALUES ($1, $2, TRUE, clock_timestamp())",
         )
         .bind(vote_id)
         .bind(auth.id)
@@ -319,7 +319,7 @@ async fn create_vote(
         kind.as_str(),
         "add_member" | "remove_member" | "add_bot" | "remove_bot" | "change_privacy"
     ) {
-        let _ = try_resolve_binary_vote(&state, vote_id).await?;
+        resolve_after_ballot(&state, chat_id, vote_id, &kind).await?;
     }
 
     let vote: VoteRow = sqlx::query_as(
@@ -345,6 +345,12 @@ struct AddTextOptionRequest {
 }
 
 async fn lock_open_vote(db: &mut sqlx::PgConnection, id: Uuid, user: Uuid) -> ApiResult<()> {
+    sqlx::query(
+        "SELECT id FROM chats WHERE id=(SELECT chat_id FROM group_votes WHERE id=$1) FOR UPDATE",
+    )
+    .bind(id)
+    .execute(&mut *db)
+    .await?;
     let expires:Option<chrono::DateTime<Utc>>=sqlx::query_scalar(
         "SELECT v.expires_at FROM group_votes v JOIN chat_members cm ON cm.chat_id=v.chat_id AND cm.user_id=$2
          WHERE v.id=$1 AND v.status='open' FOR UPDATE OF v FOR SHARE OF cm")
@@ -404,8 +410,8 @@ async fn add_text_option(
     // Automatically vote for own submitted option
     sqlx::query(
         "INSERT INTO group_vote_ballots (vote_id, user_id, option_id, cast_at)
-         VALUES ($1, $2, $3, NOW())
-         ON CONFLICT (vote_id, user_id) DO UPDATE SET option_id = EXCLUDED.option_id, cast_at = NOW()",
+         VALUES ($1, $2, $3, clock_timestamp())
+         ON CONFLICT (vote_id, user_id) DO UPDATE SET option_id = EXCLUDED.option_id, cast_at = clock_timestamp()",
     )
     .bind(vote_id)
     .bind(auth.id)
@@ -474,8 +480,8 @@ async fn add_avatar_option(
 
     sqlx::query(
         "INSERT INTO group_vote_ballots (vote_id, user_id, option_id, cast_at)
-         VALUES ($1, $2, $3, NOW())
-         ON CONFLICT (vote_id, user_id) DO UPDATE SET option_id = EXCLUDED.option_id, cast_at = NOW()",
+         VALUES ($1, $2, $3, clock_timestamp())
+         ON CONFLICT (vote_id, user_id) DO UPDATE SET option_id = EXCLUDED.option_id, cast_at = clock_timestamp()",
     )
     .bind(vote_id)
     .bind(auth.id)
@@ -540,8 +546,8 @@ async fn cast_ballot(
         }
         sqlx::query(
             "INSERT INTO group_vote_ballots (vote_id, user_id, option_id, cast_at)
-             VALUES ($1, $2, $3, NOW())
-             ON CONFLICT (vote_id, user_id) DO UPDATE SET option_id = EXCLUDED.option_id, cast_at = NOW()",
+             VALUES ($1, $2, $3, clock_timestamp())
+             ON CONFLICT (vote_id, user_id) DO UPDATE SET option_id = EXCLUDED.option_id, cast_at = clock_timestamp()",
         )
         .bind(vote_id)
         .bind(auth.id)
@@ -554,8 +560,8 @@ async fn cast_ballot(
             .ok_or_else(|| ApiError::vote_invalid("approve (true/false) is required"))?;
         sqlx::query(
             "INSERT INTO group_vote_ballots (vote_id, user_id, approve, cast_at)
-             VALUES ($1, $2, $3, NOW())
-             ON CONFLICT (vote_id, user_id) DO UPDATE SET approve = EXCLUDED.approve, cast_at = NOW()",
+             VALUES ($1, $2, $3, clock_timestamp())
+             ON CONFLICT (vote_id, user_id) DO UPDATE SET approve = EXCLUDED.approve, cast_at = clock_timestamp()",
         )
         .bind(vote_id)
         .bind(auth.id)
@@ -565,7 +571,7 @@ async fn cast_ballot(
     }
     tx.commit().await?;
     if !matches!(vote.kind.as_str(), "change_name" | "change_avatar") {
-        let _ = try_resolve_binary_vote(&state, vote_id).await?;
+        resolve_after_ballot(&state, vote.chat_id, vote_id, &vote.kind).await?;
     }
 
     let updated: VoteRow = sqlx::query_as(
@@ -595,88 +601,102 @@ async fn discard_departed_ballots(db: &mut sqlx::PgConnection, vote: &VoteRow) -
     Ok(())
 }
 
-async fn try_resolve_binary_vote(state: &AppState, vote_id: Uuid) -> ApiResult<bool> {
+async fn resolve_after_ballot(
+    state: &AppState,
+    chat: Uuid,
+    vote: Uuid,
+    kind: &str,
+) -> ApiResult<()> {
+    if try_resolve_binary_vote(state, chat, vote).await?
+        && matches!(kind, "add_member" | "remove_member")
+    {
+        membership_changed(state, &[chat]).await;
+    }
+    Ok(())
+}
+
+async fn try_resolve_binary_vote(state: &AppState, chat: Uuid, vote_id: Uuid) -> ApiResult<bool> {
     let mut tx = state.db.begin().await?;
+    let Some((vote, passed)) = resolve_binary_locked(&mut tx, chat, vote_id).await? else {
+        return Ok(false);
+    };
+    tx.commit().await?;
+    if passed {
+        if vote.kind == "remove_member"
+            && let Some(uid) = vote.target_user_id
+        {
+            state
+                .ws
+                .broadcast_to(
+                    &[uid],
+                    "chat.preferences",
+                    serde_json::json!({"chat_ids":[chat],"action":"delete"}),
+                )
+                .await;
+        }
+        if let Ok(members) = chat_member_ids(&state.db, chat).await {
+            state
+                .ws
+                .broadcast_to(
+                    &members,
+                    "chat.updated",
+                    serde_json::json!({"chat_id":chat}),
+                )
+                .await;
+        }
+    }
+    Ok(true)
+}
+
+// Re-read both membership and ballots under the same locks, including at the deadline.
+async fn resolve_binary_locked(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    chat: Uuid,
+    vote_id: Uuid,
+) -> ApiResult<Option<(VoteRow, bool)>> {
+    sqlx::query("SELECT id FROM chats WHERE id=$1 FOR UPDATE")
+        .bind(chat)
+        .execute(&mut **tx)
+        .await?;
     let vote: Option<VoteRow> = sqlx::query_as(
         "SELECT id, chat_id, kind, created_by, target_user_id, target_bot_id, target_private, status,
                 winning_option_id, expires_at, resolved_at, created_at
-         FROM group_votes WHERE id = $1 AND status = 'open' FOR UPDATE",
+         FROM group_votes WHERE id=$1 AND chat_id=$2 AND status='open'
+            AND kind NOT IN ('change_name','change_avatar') FOR UPDATE",
     )
     .bind(vote_id)
-    .fetch_optional(&mut *tx)
+    .bind(chat)
+    .fetch_optional(&mut **tx)
     .await?;
-    let Some(vote) = vote else {
-        return Ok(false);
+    let Some(vote) = vote else { return Ok(None) };
+    let (total, yes, no, expired): (i64, i64, i64, bool) = sqlx::query_as(
+        "SELECT COUNT(*),COUNT(*) FILTER (WHERE b.approve),COUNT(*) FILTER (WHERE NOT b.approve),
+                $3::timestamptz<=clock_timestamp()
+         FROM chat_members cm LEFT JOIN group_vote_ballots b
+           ON b.vote_id=$1 AND b.user_id=cm.user_id AND b.cast_at>=cm.joined_at
+         WHERE cm.chat_id=$2",
+    )
+    .bind(vote_id)
+    .bind(chat)
+    .bind(vote.expires_at)
+    .fetch_one(&mut **tx)
+    .await?;
+    let status = match evaluate_binary_vote(yes as usize, no as usize, total as usize) {
+        BinaryVoteOutcome::Open if !expired => return Ok(None),
+        BinaryVoteOutcome::Open => "expired",
+        BinaryVoteOutcome::Rejected => "rejected",
+        BinaryVoteOutcome::Passed => "passed",
     };
-
-    sqlx::query("SELECT id FROM chats WHERE id=$1 FOR UPDATE")
-        .bind(vote.chat_id)
-        .execute(&mut *tx)
-        .await?;
-    let (total_members,): (i64,) =
-        sqlx::query_as("SELECT COUNT(*) FROM chat_members WHERE chat_id = $1")
-            .bind(vote.chat_id)
-            .fetch_one(&mut *tx)
-            .await?;
-    let (yes, no): (i64, i64) = sqlx::query_as(
-        "SELECT
-            COALESCE(SUM(CASE WHEN approve = TRUE THEN 1 ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN approve = FALSE THEN 1 ELSE 0 END), 0)
-         FROM group_vote_ballots b JOIN group_votes v ON v.id=b.vote_id
-         JOIN chat_members cm ON cm.chat_id=v.chat_id AND cm.user_id=b.user_id AND cm.joined_at<=b.cast_at
-         WHERE b.vote_id=$1",
-    )
-    .bind(vote_id)
-    .fetch_one(&mut *tx)
-    .await?;
-
-    discard_departed_ballots(&mut tx, &vote).await?;
-    match evaluate_binary_vote(yes as usize, no as usize, total_members as usize) {
-        BinaryVoteOutcome::Open => Ok(false),
-        BinaryVoteOutcome::Rejected => {
-            sqlx::query(
-                "UPDATE group_votes SET status = 'rejected', resolved_at = NOW() WHERE id = $1",
-            )
-            .bind(vote_id)
-            .execute(&mut *tx)
-            .await?;
-            tx.commit().await?;
-            Ok(true)
-        }
-        BinaryVoteOutcome::Passed => {
-            apply_binary_vote_effect(&mut tx, &vote).await?;
-            sqlx::query(
-                "UPDATE group_votes SET status = 'passed', resolved_at = NOW() WHERE id = $1",
-            )
-            .bind(vote_id)
-            .execute(&mut *tx)
-            .await?;
-            tx.commit().await?;
-            if vote.kind == "remove_member"
-                && let Some(uid) = vote.target_user_id
-            {
-                state
-                    .ws
-                    .broadcast_to(
-                        &[uid],
-                        "chat.preferences",
-                        serde_json::json!({"chat_ids":[vote.chat_id],"action":"delete"}),
-                    )
-                    .await;
-            }
-            if let Ok(members) = chat_member_ids(&state.db, vote.chat_id).await {
-                state
-                    .ws
-                    .broadcast_to(
-                        &members,
-                        "chat.updated",
-                        serde_json::json!({"chat_id": vote.chat_id}),
-                    )
-                    .await;
-            }
-            Ok(true)
-        }
+    discard_departed_ballots(tx, &vote).await?;
+    if status == "passed" {
+        apply_binary_vote_effect(tx, &vote).await?;
     }
+    sqlx::query("UPDATE group_votes SET status=$2,resolved_at=clock_timestamp() WHERE id=$1")
+        .bind(vote_id)
+        .bind(status)
+        .execute(&mut **tx)
+        .await?;
+    Ok(Some((vote, status == "passed")))
 }
 
 async fn apply_binary_vote_effect(
@@ -687,8 +707,8 @@ async fn apply_binary_vote_effect(
         "add_member" => {
             if let Some(uid) = vote.target_user_id {
                 sqlx::query(
-                    "INSERT INTO chat_members (chat_id, user_id, is_founder)
-                     VALUES ($1, $2, FALSE) ON CONFLICT DO NOTHING",
+                    "INSERT INTO chat_members (chat_id, user_id, is_founder,joined_at,last_read_at)
+                     VALUES ($1, $2, FALSE,statement_timestamp(),statement_timestamp()) ON CONFLICT DO NOTHING",
                 )
                 .bind(vote.chat_id)
                 .bind(uid)
@@ -741,49 +761,80 @@ async fn apply_binary_vote_effect(
     Ok(())
 }
 
-/// Periodic background worker to finalize expired votes (plurality winner for name/avatar, expiry for binary).
-pub async fn finalize_expired_votes(state: &AppState) {
-    let expired: Vec<VoteRow> = match sqlx::query_as(
-        "SELECT id, chat_id, kind, created_by, target_user_id, target_bot_id, target_private, status,
-                winning_option_id, expires_at, resolved_at, created_at
-         FROM group_votes
-         WHERE status = 'open' AND expires_at <= NOW()",
-    )
-    .fetch_all(&state.db)
-    .await
-    {
-        Ok(v) => v,
-        Err(_) => return,
-    };
-
-    for vote in expired {
-        match finalize_one(&state.db, &vote).await {
-            Ok(true) => {
-                if let Ok(members) = chat_member_ids(&state.db, vote.chat_id).await {
-                    state
-                        .ws
-                        .broadcast_to(
-                            &members,
-                            "vote.resolved",
-                            serde_json::json!({"vote_id":vote.id,"chat_id":vote.chat_id}),
-                        )
-                        .await;
-                }
-            }
-            Err(e) => tracing::warn!(id=%vote.id,code=e.code,"Vote resolution will be retried"),
-            Ok(false) => {}
-        }
+pub(super) async fn membership_changed(state: &AppState, chats: &[Uuid]) {
+    if !chats.is_empty() {
+        resolve_pending(state, Some(chats)).await;
     }
 }
 
-async fn finalize_one(db: &sqlx::PgPool, vote: &VoteRow) -> ApiResult<bool> {
+pub async fn finalize_expired_votes(state: &AppState) {
+    resolve_pending(state, None).await;
+}
+
+async fn resolve_pending(state: &AppState, chats: Option<&[Uuid]>) {
+    let mut changed = chats.map(<[Uuid]>::to_vec);
+    loop {
+        let votes: Vec<VoteRow> = match sqlx::query_as(
+            "SELECT id, chat_id, kind, created_by, target_user_id, target_bot_id, target_private, status,
+                winning_option_id, expires_at, resolved_at, created_at
+             FROM group_votes WHERE status='open' AND
+                (($1::uuid[] IS NULL AND expires_at<=NOW()) OR
+                 (chat_id=ANY($1) AND kind NOT IN ('change_name','change_avatar')))
+             ORDER BY expires_at,id",
+        )
+        .bind(changed.as_deref())
+        .fetch_all(&state.db)
+        .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!(code=ApiError::from(e).code, "Vote resolution deferred");
+                return;
+            }
+        };
+        let mut next = Vec::new();
+        for vote in votes {
+            let result = if matches!(vote.kind.as_str(), "change_name" | "change_avatar") {
+                finalize_plurality(&state.db, &vote).await
+            } else {
+                try_resolve_binary_vote(state, vote.chat_id, vote.id).await
+            };
+            match result {
+                Ok(true) => {
+                    if matches!(vote.kind.as_str(), "add_member" | "remove_member") {
+                        next.push(vote.chat_id);
+                    }
+                    if let Ok(members) = chat_member_ids(&state.db, vote.chat_id).await {
+                        state
+                            .ws
+                            .broadcast_to(
+                                &members,
+                                "vote.resolved",
+                                serde_json::json!({"vote_id":vote.id,"chat_id":vote.chat_id}),
+                            )
+                            .await;
+                    }
+                }
+                Err(e) => tracing::warn!(id=%vote.id,code=e.code,"Vote resolution will be retried"),
+                Ok(false) => {}
+            }
+        }
+        if next.is_empty() {
+            return;
+        }
+        // A successful removal can itself give another vote a majority.
+        changed = Some(next);
+    }
+}
+
+async fn finalize_plurality(db: &sqlx::PgPool, vote: &VoteRow) -> ApiResult<bool> {
     let mut tx = db.begin().await?;
-    if sqlx::query("SELECT id FROM group_votes WHERE id=$1 AND status='open' AND expires_at<=NOW() FOR UPDATE SKIP LOCKED")
-        .bind(vote.id).fetch_optional(&mut *tx).await?.is_none(){return Ok(false)}
     sqlx::query("SELECT id FROM chats WHERE id=$1 FOR UPDATE")
         .bind(vote.chat_id)
         .execute(&mut *tx)
         .await?;
+    if sqlx::query("SELECT id FROM group_votes WHERE id=$1 AND status='open' AND expires_at<=NOW() FOR UPDATE SKIP LOCKED")
+        .bind(vote.id).fetch_optional(&mut *tx).await?.is_none(){return Ok(false)}
     discard_departed_ballots(&mut tx, vote).await?;
     let mut winning = None;
     if matches!(vote.kind.as_str(), "change_name" | "change_avatar") {
@@ -827,4 +878,115 @@ async fn finalize_one(db: &sqlx::PgPool, vote: &VoteRow) -> ApiResult<bool> {
     .await?;
     tx.commit().await?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL database in DATABASE_URL"]
+    async fn recounts_current_members_on_leave_rejoin_and_expiry() -> ApiResult<()> {
+        let pool = sqlx::PgPool::connect(&std::env::var("DATABASE_URL").unwrap()).await?;
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let mut tx = pool.begin().await?;
+        let chat = Uuid::now_v7();
+        let a = Uuid::now_v7();
+        let b = Uuid::now_v7();
+        sqlx::query("INSERT INTO chats(id,kind,governance_mode) VALUES ($1,'group','communist')")
+            .bind(chat)
+            .execute(&mut *tx)
+            .await?;
+        for user in [a, b] {
+            sqlx::query(
+                "INSERT INTO users(id,username,display_name,password_hash,totp_secret,gender)
+                VALUES ($1,$2,'test','','','other')",
+            )
+            .bind(user)
+            .bind(user.to_string())
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query("INSERT INTO chat_members(chat_id,user_id) VALUES ($1,$2)")
+                .bind(chat)
+                .bind(user)
+                .execute(&mut *tx)
+                .await?;
+        }
+        let immediate = Uuid::now_v7();
+        let deadline = Uuid::now_v7();
+        let rejoined = Uuid::now_v7();
+        for (vote, user) in [(immediate, a), (deadline, a), (rejoined, b)] {
+            sqlx::query(
+                "INSERT INTO group_votes(id,chat_id,kind,created_by,target_private,expires_at)
+                VALUES($1,$2,'change_privacy',$3,false,now()+interval '1 day')",
+            )
+            .bind(vote)
+            .bind(chat)
+            .bind(user)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "INSERT INTO group_vote_ballots(vote_id,user_id,approve) VALUES($1,$2,true)",
+            )
+            .bind(vote)
+            .bind(user)
+            .execute(&mut *tx)
+            .await?;
+            assert!(resolve_binary_locked(&mut tx, chat, vote).await?.is_none());
+        }
+        sqlx::query("DELETE FROM chat_members WHERE chat_id=$1 AND user_id=$2")
+            .bind(chat)
+            .bind(b)
+            .execute(&mut *tx)
+            .await?;
+        assert!(
+            resolve_binary_locked(&mut tx, chat, immediate)
+                .await?
+                .unwrap()
+                .1
+        );
+        assert!(
+            resolve_binary_locked(&mut tx, chat, immediate)
+                .await?
+                .is_none()
+        );
+        let private: bool = sqlx::query_scalar("SELECT is_private FROM chats WHERE id=$1")
+            .bind(chat)
+            .fetch_one(&mut *tx)
+            .await?;
+        assert!(!private);
+        sqlx::query("UPDATE group_votes SET expires_at=now()-interval '1 second' WHERE chat_id=$1")
+            .bind(chat)
+            .execute(&mut *tx)
+            .await?;
+        assert!(
+            resolve_binary_locked(&mut tx, chat, deadline)
+                .await?
+                .unwrap()
+                .1
+        );
+        sqlx::query(
+            "INSERT INTO chat_members(chat_id,user_id,joined_at) VALUES($1,$2,clock_timestamp())",
+        )
+        .bind(chat)
+        .bind(b)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("DELETE FROM users WHERE id=$1")
+            .bind(a)
+            .execute(&mut *tx)
+            .await?;
+        assert!(
+            !resolve_binary_locked(&mut tx, chat, rejoined)
+                .await?
+                .unwrap()
+                .1
+        );
+        let status: String = sqlx::query_scalar("SELECT status FROM group_votes WHERE id=$1")
+            .bind(rejoined)
+            .fetch_one(&mut *tx)
+            .await?;
+        assert_eq!(status, "expired");
+        tx.rollback().await?;
+        Ok(())
+    }
 }

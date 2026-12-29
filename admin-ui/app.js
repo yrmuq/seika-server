@@ -130,11 +130,11 @@ async function api(path, options = {}) {
   try {
     res = await fetch(path, { ...options, headers });
   } catch (error) {
-    if (token === state.token) showAlert(t(90));
+    if (token === state.token && !options.signal?.aborted) showAlert(t(90));
     throw new RequestError(t(90), { cause: error });
   }
   const data = await res.json().catch(() => ({}));
-  if (token !== state.token) throw new RequestError();
+  if (token !== state.token || options.signal?.aborted) throw new RequestError();
   if (!res.ok) {
     if (res.status === 401 && state.token) {
       logout();
@@ -498,10 +498,10 @@ function badge(id, enabled) {
   return node("span", enabled ? "enabled" : "disabled", t(id));
 }
 
-function renderTable(section, entries, draw) {
+function renderTable(section, entries, draw, append = false) {
   const body = byId(section + "-table").tBodies[0];
-  body.replaceChildren();
-  if (!entries.length) {
+  if (!append) body.replaceChildren();
+  if (!append && !entries.length) {
     const cell = node("td", "empty", t(75));
     cell.colSpan = 4;
     body.insertRow().append(cell);
@@ -536,9 +536,8 @@ async function renderUsers() {
   }));
 }
 
-async function renderInvites() {
-  const invites = await api("/admin/api/v1/invites");
-  renderTable("invites", invites, item => {
+const listRows = {
+  invites(item) {
     const expired = item.expires_at && new Date(item.expires_at) <= new Date();
     const status = item.used_at ? 140 : expired ? 79 : 141;
     return {
@@ -547,12 +546,8 @@ async function renderInvites() {
       open: () => detail(item.code_preview,
         [[122, formatDate(item.created_at)], [43, badge(status, status === 141)]], [deletion("invites", item.id)]),
     };
-  });
-}
-
-async function renderChats() {
-  const chats = await api("/admin/api/v1/chats");
-  renderTable("chats", chats, item => {
+  },
+  chats(item) {
     const name = item.name || item.id;
     const mode = { owner: t(94), communist: t(95) }[item.governance_mode] || item.governance_mode;
     const members = node("span", "members", item.member_count);
@@ -561,19 +556,66 @@ async function renderChats() {
       name, glyph: "chats", fields: [mode, members],
       open: () => detail(name, [[46, mode], [47, item.member_count]], [deletion("chats", item.id)]),
     };
-  });
-}
-
-async function renderBots() {
-  const bots = await api("/admin/api/v1/bots");
-  renderTable("bots", bots, item => {
+  },
+  bots(item) {
     const username = item.username ? "@" + item.username : "—";
     return {
       name: item.name, glyph: "bots", fields: [username, day(item.created_at)],
       open: () => detail(item.name, [[136, username], [137, formatDate(item.created_at)]], [deletion("bots", item.id)]),
     };
-  });
+  },
+};
+
+const search = byId("list-search");
+const more = byId("btn-more");
+let listRequest;
+let searchTimer;
+let cursor;
+
+function resetList() {
+  clearTimeout(searchTimer);
+  listRequest?.abort();
+  cursor = null;
+  more.classList.add("hidden");
+  byId("list-count").textContent = "";
+  if (listRows[state.activeTab]) byId(state.activeTab + "-table").tBodies[0].replaceChildren();
 }
+
+async function loadList(append = false) {
+  const section = state.activeTab;
+  if (!listRows[section] || (append && !cursor)) return;
+  clearTimeout(searchTimer);
+  listRequest?.abort();
+  const request = listRequest = new AbortController();
+  const size = 50;
+  const params = new URLSearchParams({ q: search.value.trim(), limit: size + 1 });
+  if (append) {
+    // Keep the original timestamp, including the server's sub-millisecond precision.
+    params.set("before", cursor.created_at);
+    params.set("before_id", cursor.id);
+  }
+  showAlert("");
+  more.disabled = true;
+  try {
+    const rows = await api("/admin/api/v1/" + section + "?" + params, { signal: request.signal });
+    if (request.signal.aborted) return;
+    const page = rows.slice(0, size);
+    const shown = (append ? cursor.shown : 0) + page.length;
+    renderTable(section, page, listRows[section], append);
+    byId("list-count").textContent = t(148, { count: shown });
+    const last = page.at(-1);
+    cursor = rows.length > size ? { id: last.id, created_at: last.created_at, shown } : null;
+    more.classList.toggle("hidden", !cursor);
+  } finally {
+    if (request === listRequest) more.disabled = false;
+  }
+}
+
+search.oninput = () => {
+  resetList();
+  searchTimer = setTimeout(handle(() => loadList()), 220);
+};
+more.onclick = handle(() => loadList(true));
 
 async function renderAudit() {
   const logs = await api("/admin/api/v1/audit");
@@ -587,12 +629,10 @@ async function renderAudit() {
 }
 
 async function refreshActiveTab() {
+  if (listRows[state.activeTab]) return loadList();
   const loaders = {
     overview: renderOverview,
     users: renderUsers,
-    invites: renderInvites,
-    chats: renderChats,
-    bots: renderBots,
     audit: renderAudit,
   };
   showAlert("");
@@ -708,6 +748,11 @@ copyCode("btn-copy-totp", "totp-secret-text");
 function showTab(name) {
   closeDialog(byId("menu-dialog"));
   state.activeTab = name;
+  resetList();
+  search.value = "";
+  byId("list-tools").classList.toggle("hidden", !listRows[name]);
+  search.dataset.placeholder = { invites: 150, bots: 151 }[name] || 147;
+  labelControl(search);
   for (const tab of document.querySelectorAll(".tab")) {
     const active = tab.dataset.tab === name;
     tab.classList.toggle("active", active);

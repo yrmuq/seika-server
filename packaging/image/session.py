@@ -10,6 +10,7 @@ import struct
 import time
 import urllib.error
 import urllib.request
+import urllib.parse
 import uuid
 
 PUBLIC = "http://127.0.0.1:" + os.environ["PUBLIC_PORT"] + "/api/v1/"
@@ -79,22 +80,59 @@ direct_id = direct[0]["id"]
 request(f"chats/{direct_id}/messages", {"body": "Hello"}, token)
 for viewer, mine in [(token, True), (peers[0]["access_token"], False)]:
     assert next(c for c in request("chats", token=viewer) if c["id"] == direct_id)["last_message_is_mine"] is mine
+# Only advance as far as the message this viewer has seen.
+dm = f"chats/{direct_id}"
+viewer = peers[0]["access_token"]
+first = request(dm + "/messages", token=viewer)[0]
+second = request(dm + "/messages", {"body": "Later"}, token)
+read = dm + "/read?through="
+assert request(read + first["id"], {}, viewer)["at"] == first["created_at"]
+assert request(dm, token=viewer)["unread_count"] == 1
+request(read + second["id"], {}, viewer)
+assert request(read + first["id"], {}, viewer)["at"] == second["created_at"]
+assert request(dm, token=viewer)["unread_count"] == 0
+assert request(dm + "/messages?before=" + second["id"], token=viewer) == [first]
+
 bot = request("bots", {"name": "Example"}, token)
-post = request("webhooks/bot/" + bot["id"], {"title": "Forecast"}, bot["api_token"])
+webhook = "webhooks/bot/" + bot["id"]
+payload = {"title": "Forecast", "client_id": str(key)}
+with concurrent.futures.ThreadPoolExecutor(4) as pool:
+    repeats = list(pool.map(lambda _: request(webhook, payload, bot["api_token"]), range(4)))
+post = repeats[0]
+assert all(item == post for item in repeats)
 bot_messages = "chats/" + bot["dm_chat_id"] + "/messages"
+history = request(bot_messages, token=token)
+assert len(history) == 1 and history[0]["created_at"] == post["created_at"]
 post_path = bot_messages + "/" + post["id"]
 request(post_path, {"body": "Changed"}, token, method="PATCH", status=403)
 reply = request(bot_messages, {"body": "Thanks", "reply": post["id"]}, token)
 request(post_path, token=token, method="DELETE")
+receipt = request(webhook, payload, bot["api_token"])
+assert receipt == {"id": post["id"], "chat": bot["dm_chat_id"], "removed": True}
 remaining = request(bot_messages, token=token)
 assert [m["id"] for m in remaining] == [reply["id"]]
 assert remaining[0]["reply"] == post["id"] and remaining[0].get("quote") is None
 request("bots/" + bot["id"], token=root, base=ADMIN, method="DELETE")
 assert all(r["id"] != bot["dm_chat_id"] for r in request("chats", token=token))
+# An insert between pages must not shift older chats off the list.
+pages = request("chats", token=root, base=ADMIN)
+latest = request("chats?limit=1", token=root, base=ADMIN)[0]
+assert latest == pages[0] and len(pages) >= 2
+more = urllib.parse.urlencode({"before": latest["created_at"], "before_id": latest["id"]})
+request("chats/group", {"name": "New page", "governance_mode": "owner"}, token)
+assert request("chats?" + more, token=root, base=ADMIN) == pages[1:]
+assert len(request("chats?q=New%20page", token=root, base=ADMIN)) == 1
 owner = peers[1]
+lost = request("chats/direct", {"peer_user_id": owner["user"]["id"]}, token)
+past = "chats/" + lost["id"]
+original = request(past + "/messages", {"body": "Keep me"}, token)
 bot = request("bots", {"name": "Owned"}, owner["access_token"])
 request("users/" + owner["user"]["id"], token=root, base=ADMIN, method="DELETE")
 request("chats", token=owner["access_token"], status=401)
+assert request(past, token=token)["peer_deleted"]
+assert request(past + "/messages", token=token)[0]["id"] == original["id"]
+request(past + "/messages", {"body": "No recipient"}, token, status=410)
+request(past + "/call/start", {}, token, status=410)
 assert all(r["id"] != bot["dm_chat_id"] for r in request("chats", token=root, base=ADMIN))
 target = "users/" + user["user"]["id"]
 request(target, token=root, base=ADMIN, method="DELETE", status=400)

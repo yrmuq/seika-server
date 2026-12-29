@@ -1,20 +1,22 @@
 # Module Map
 
-- `src/main.rs` — Entrypoint wiring PostgreSQL, Redis, storage, push, public HTTP/WS listener, isolated admin listener, and background workers (vote finalizer, file TTL janitor).
+- `src/main.rs` — Entrypoint wiring PostgreSQL, Redis, storage, push, public HTTP/WS listener, isolated admin listener, and independent call, vote, push delivery and file cleanup workers, and bounded graceful shutdown.
 - `src/config.rs` — Environment configuration loader and validator (domain, registration mode, security, storage, push, LiveKit, voting, webhooks).
 - `src/errors.rs` — Permanent `SEIKA-SRV-xxxx` error codes and JSON HTTP error responses.
 - `src/db.rs` — PostgreSQL pool, embedded SQL migrations, and `root` bootstrap.
 - `src/auth.rs` — Argon2id hashing, JWT minting/verification, RFC 6238 TOTP, per-key 60-second fixed-window rate limiter, and brute-force lockout.
 - `src/storage.rs` — `StorageBackend` trait with AES-256-GCM encrypted local volume and SigV4 S3-compatible backend plus TTL cleanup.
 - `src/livekit.rs` — LiveKit JWT access token generator and screen-share quality preset definitions.
-- `src/push.rs` — `PushDispatcher` for ntfy, UnifiedPush and FCM HTTP v1.
+- `src/push.rs` formats and sends ntfy, UnifiedPush and FCM HTTP v1 deliveries. `src/push/queue.rs` and migration 0016 schedule each recipient in the writer transaction and recheck eligibility on retries.
 - `src/webhooks.rs` — Link button (`sign`, `url`) and HTTP(S) URL validation for inbound bot messages. `src/routes/bots.rs` issues and rotates bot tokens and handles JSON/multipart inbound posts (with optional inline `attachments` and `image_file` uploads). Migration 0009 revokes legacy credentials and stores the normalized token hash.
-- `src/ws.rs` — Real-time WebSocket hub with session revocation, bounded local queues and optional Redis pub/sub fan-out for multi-instance scaling.
+- `src/ws.rs` — Real-time WebSocket hub with session revocation, bounded local queues and optional Redis fan-out, expiring per-instance presence snapshots and targeted resync after publish failures.
 - `src/i18n.rs` — UTF-8 INI catalog loader (`languages/English.ini`, `languages/Russian.ini`) with BOM tolerance and English fallback.
 - `src/routes/chats.rs` builds viewer-specific chat previews and outgoing message flags, checks message deletion rights for authors and bot owners, and expires unreferenced attachments and inline images.
 - `src/routes/` — REST v1 handlers (`health`, `auth`, `users`, `chats`, `votes`, `bots`, `calls`, `admin`).
 - `admin-ui/` — Responsive admin panel with top navigation, a resizable compact menu, live language and theme selection, and a 7/14-day activity graph from the audit log. `src/routes/admin.rs` serves its static resources including Inter, Lucide icons and the shared header and favicon image.
 - `migrations/0001_initial.sql` — Initial domain-agnostic PostgreSQL schema.
+- Migration 0015 and `src/routes/calls.rs` stage device handovers and preserve anonymous conversation intervals. `src/routes/votes.rs` recounts eligible ballots when membership changes and at expiry.
+- Migration 0017 adds bot receipts, message ordering and admin pagination indexes, and schedules detached uploads for removal. `src/routes/admin.rs` and `admin-ui/app.js` paginate chats, invites and bots by timestamp and ID.
 - `migrations/0005_call_history.sql` and `src/routes/history.sql` — call connection intervals, per-recipient ring limits, and live and completed call cards accounting for reconnects.
 - `deploy/` — Production `docker-compose.yml`, Caddyfile, and LiveKit configuration template.
 - `migrations/0006_message_replies.sql` and `src/routes/messages.sql` — reply references, live quote previews and edit timestamps. Retire 0006 after rollout and baseline consolidation.
@@ -25,4 +27,4 @@
 - `migrations/0012_bot_features.sql` — historical bot feature migration superseded by 0014.
 - `migrations/0013_bot_full.sql` — historical bot expansion migration superseded by 0014.
 - `migrations/0014_simplify_bot_messages.sql` — renames `messages.content` → `body`, `messages.reply_to` → `reply`, and `bots.allow_critical_push` → `critical_push`; adds top-level `messages.title`, `image_url`, and `image_file` (backfilled from `card`); converts link buttons to `{ sign, url }`; removes `card`, `external_id`, `metadata`, `expires_at`, `chats.topic`, `bots.recent_errors`, outbound webhook columns, and `bot_webhook_deliveries`.
-- `packaging/image/database.sh` and `session.py` test a disposable PostgreSQL cluster, persistence after replacement, the running image, vote counts after leaving, account and bot removal and session invalidation.
+- `packaging/image/database.sh` and `session.py` test a disposable PostgreSQL cluster, persistence after replacement, the running image, vote counts after leaving, read cursors, bot retries, pagination, read-only conversations after account removal and session invalidation.

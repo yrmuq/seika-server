@@ -44,7 +44,8 @@ LEFT JOIN bots b ON b.id = m.sender_bot_id
 LEFT JOIN messages q ON q.chat_id = m.chat_id AND q.id = m.reply
 LEFT JOIN users qu ON qu.id = q.sender_user_id
 LEFT JOIN bots qb ON qb.id = q.sender_bot_id
-WHERE (viewer.cleared_at IS NULL OR m.created_at > viewer.cleared_at) AND m.chat_id = $1 AND ($2::uuid IS NULL OR m.id < $2)
+WHERE (viewer.cleared_at IS NULL OR m.created_at > viewer.cleared_at) AND m.chat_id = $1 AND ($2::uuid IS NULL OR
+      COALESCE((m.created_at,m.id) < (SELECT created_at,id FROM messages WHERE chat_id=$1 AND id=$2), m.id<$2))
   AND ($3::uuid IS NULL OR m.id = $3)
-ORDER BY m.id DESC
+ORDER BY m.created_at DESC, m.id DESC
 LIMIT $4

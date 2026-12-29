@@ -91,24 +91,47 @@ pub(super) fn last_seen_form(gender: &str) -> &'static str {
     }
 }
 
-// Send only what direct contacts need to update the status without refetching their chats.
-pub(super) async fn notify_contacts(state: &AppState, id: Uuid) {
-    let row = sqlx::query_as::<_, (Vec<Uuid>, chrono::DateTime<Utc>, String)>(
-        "SELECT ARRAY(SELECT DISTINCT peer.user_id FROM chat_members me
-          JOIN chats c ON c.id=me.chat_id JOIN chat_members peer ON peer.chat_id=c.id
-          WHERE me.user_id=$1 AND c.kind='direct' AND peer.user_id<>$1),
-          last_seen_at, gender FROM users WHERE id=$1",
+// Membership is checked on this server; presence snapshots never carry recipient lists.
+pub(crate) async fn notify_presence(
+    db: &sqlx::PgPool,
+    hub: &crate::ws::WsHub,
+    users: &[Uuid],
+    local_only: bool,
+) -> Result<(), sqlx::Error> {
+    let rows = sqlx::query_as::<_, (Uuid, Vec<Uuid>, chrono::DateTime<Utc>, String)>(
+        "SELECT u.id, array_agg(DISTINCT peer.user_id), u.last_seen_at, u.gender
+         FROM users u JOIN chat_members me ON me.user_id=u.id
+         JOIN chats c ON c.id=me.chat_id JOIN chat_members peer ON peer.chat_id=c.id
+         WHERE u.id=ANY($1) AND c.kind='direct' AND peer.user_id<>u.id GROUP BY u.id",
     )
-    .bind(id)
-    .fetch_optional(&state.db)
-    .await;
-    if let Ok(Some((ids, seen, gender))) = row {
+    .bind(users)
+    .fetch_all(db)
+    .await?;
+    if local_only && rows.len() > 64 {
+        // A whole instance coming back should not overflow a busy contact's socket.
+        let targets: std::collections::HashSet<_> =
+            rows.into_iter().flat_map(|(_, ids, _, _)| ids).collect();
+        hub.refresh_local(&targets.into_iter().collect::<Vec<_>>());
+        return Ok(());
+    }
+    for (id, ids, seen, gender) in rows {
         let data = serde_json::json!({
-            "user_id": id, "online": state.ws.is_online(id),
+            "user_id": id, "online": hub.is_online(id),
             "last_seen_at": seen, "last_seen_form": last_seen_form(&gender)
         });
-        state.ws.broadcast_to(&ids, "presence.changed", data).await;
+        if local_only {
+            hub.deliver_local(
+                &ids,
+                &crate::ws::WsEvent {
+                    event_type: "presence.changed".into(),
+                    payload: data,
+                },
+            );
+        } else {
+            hub.broadcast_to(&ids, "presence.changed", data).await;
+        }
     }
+    Ok(())
 }
 
 async fn update_me(
@@ -161,7 +184,7 @@ async fn update_me(
                 serde_json::json!({"gender":value}),
             )
             .await;
-        notify_contacts(&state, auth.id).await;
+        let _ = notify_presence(&state.db, &state.ws, &[auth.id], false).await;
     }
     get_me(State(state), AuthenticatedUser(auth)).await
 }
@@ -202,6 +225,14 @@ async fn change_password(
     Ok(Json(serde_json::json!({ "status": "password_updated" })))
 }
 
+// Record the storage key in the same transaction so a restart cannot strand the old avatar.
+pub(super) async fn retire_avatar(db: &mut sqlx::PgConnection, key: &str) -> ApiResult<()> {
+    sqlx::query("INSERT INTO files(id,storage_key,filename,content_type,size_bytes,expires_at)
+        VALUES($1,$2,'avatar.img','application/octet-stream',0,clock_timestamp()) ON CONFLICT(storage_key) DO NOTHING")
+        .bind(Uuid::now_v7()).bind(key).execute(db).await?;
+    Ok(())
+}
+
 async fn upload_my_avatar(
     State(state): State<AppState>,
     AuthenticatedUser(auth): AuthenticatedUser,
@@ -211,22 +242,27 @@ async fn upload_my_avatar(
     let key = format!("avatars/user-{}-{}.img", auth.id, Uuid::now_v7());
     state.storage.put(&key, &data).await?;
 
-    let old_key: Option<(Option<String>,)> =
-        sqlx::query_as("SELECT avatar_key FROM users WHERE id = $1")
+    let mut tx = state.db.begin().await?;
+    let old: Option<(Option<String>,)> =
+        sqlx::query_as("SELECT avatar_key FROM users WHERE id=$1 FOR UPDATE")
             .bind(auth.id)
-            .fetch_optional(&state.db)
+            .fetch_optional(&mut *tx)
             .await?;
-
-    sqlx::query("UPDATE users SET avatar_key = $1 WHERE id = $2")
-        .bind(&key)
-        .bind(auth.id)
-        .execute(&state.db)
-        .await?;
-
-    if let Some((Some(old),)) = old_key {
-        let _ = state.storage.delete(&old).await;
+    if let Some((old,)) = old {
+        sqlx::query("UPDATE users SET avatar_key=$1 WHERE id=$2")
+            .bind(&key)
+            .bind(auth.id)
+            .execute(&mut *tx)
+            .await?;
+        if let Some(old) = old {
+            retire_avatar(&mut tx, &old).await?;
+        }
+        tx.commit().await?;
+    } else {
+        retire_avatar(&mut tx, &key).await?;
+        tx.commit().await?;
+        return Err(ApiError::not_found("User not found"));
     }
-
     Ok(Json(serde_json::json!({
         "avatar_url": format!("/api/v1/users/{}/avatar", auth.id)
     })))

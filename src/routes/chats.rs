@@ -93,7 +93,11 @@ pub async fn chat_member_ids(db: &sqlx::PgPool, chat_id: Uuid) -> ApiResult<Vec<
     Ok(rows.into_iter().map(|(id,)| id).collect())
 }
 
-pub async fn require_membership(db: &sqlx::PgPool, chat_id: Uuid, user_id: Uuid) -> ApiResult<()> {
+pub async fn require_membership(
+    db: impl sqlx::PgExecutor<'_>,
+    chat_id: Uuid,
+    user_id: Uuid,
+) -> ApiResult<()> {
     let exists: Option<(Uuid,)> =
         sqlx::query_as("SELECT user_id FROM chat_members WHERE chat_id = $1 AND user_id = $2")
             .bind(chat_id)
@@ -104,6 +108,52 @@ pub async fn require_membership(db: &sqlx::PgPool, chat_id: Uuid, user_id: Uuid)
         return Err(ApiError::forbidden("You are not a member of this chat"));
     }
     Ok(())
+}
+
+async fn lock_chat(db: &mut sqlx::PgConnection, chat: Uuid) -> ApiResult<()> {
+    sqlx::query("SELECT id FROM chats WHERE id=$1 FOR UPDATE")
+        .bind(chat)
+        .fetch_optional(db)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Chat not found"))?;
+    Ok(())
+}
+
+pub(super) async fn lock_sendable_chat(db: &mut sqlx::PgConnection, chat: Uuid) -> ApiResult<()> {
+    lock_chat(db, chat).await?;
+    let missing: bool = sqlx::query_scalar(
+        "SELECT kind='direct' AND
+         (SELECT COUNT(*) FROM chat_members WHERE chat_id=$1) +
+         (SELECT COUNT(*) FROM chat_bots WHERE chat_id=$1) < 2
+         FROM chats WHERE id=$1",
+    )
+    .bind(chat)
+    .fetch_one(db)
+    .await?;
+    if missing {
+        return Err(ApiError::new(
+            axum::http::StatusCode::GONE,
+            "SEIKA-SRV-2009",
+            "Account deleted",
+        ));
+    }
+    Ok(())
+}
+
+// The caller holds the chat lock. Transaction start time can predate an earlier commit.
+pub(super) async fn next_message_time(
+    db: &mut sqlx::PgConnection,
+    chat: Uuid,
+) -> ApiResult<chrono::DateTime<Utc>> {
+    Ok(sqlx::query_scalar(
+        "UPDATE chats SET updated_at=GREATEST(clock_timestamp(),
+        (SELECT created_at + interval '1 microsecond' FROM messages WHERE chat_id=$1
+         ORDER BY created_at DESC, id DESC LIMIT 1))
+        WHERE id=$1 RETURNING updated_at",
+    )
+    .bind(chat)
+    .fetch_one(db)
+    .await?)
 }
 
 #[derive(sqlx::FromRow)]
@@ -175,15 +225,17 @@ async fn load_chat_details(
          LEFT JOIN chat_members viewer ON viewer.chat_id=c.id AND viewer.user_id=$2
          CROSS JOIN LATERAL (SELECT * FROM messages WHERE chat_id=c.id
          AND (viewer.cleared_at IS NULL OR created_at>viewer.cleared_at)
-         ORDER BY id DESC LIMIT 1) m"
+         ORDER BY created_at DESC, id DESC LIMIT 1) m"
     ).bind(&ids).bind(viewer_id).fetch_all(&state.db).await?;
     let latest: HashMap<_, _> = latest.into_iter().map(|m| (m.chat_id, m)).collect();
     let unread: HashMap<Uuid, i64> = sqlx::query_as(
-        "SELECT m.chat_id,COUNT(*) FROM messages m
-         JOIN chat_members cm ON cm.chat_id=m.chat_id AND cm.user_id=$2
-         WHERE m.chat_id=ANY($1) AND m.call_history IS NULL AND m.created_at>cm.last_read_at
-         AND (cm.cleared_at IS NULL OR m.created_at>cm.cleared_at)
-         AND m.sender_user_id IS DISTINCT FROM $2 GROUP BY m.chat_id",
+        "SELECT cm.chat_id, unread.total FROM chat_members cm
+         CROSS JOIN LATERAL (
+           SELECT count(*) AS total FROM messages m
+           WHERE m.chat_id=cm.chat_id AND m.call_history IS NULL
+             AND m.created_at>GREATEST(cm.last_read_at,cm.cleared_at)
+             AND m.sender_user_id IS DISTINCT FROM $2
+         ) unread WHERE cm.user_id=$2 AND cm.chat_id=ANY($1)",
     )
     .bind(&ids)
     .bind(viewer_id)
@@ -203,6 +255,7 @@ async fn load_chat_details(
         let last_msg = latest.get(&chat.id);
         let unread_count = unread.get(&chat.id).copied().unwrap_or_default();
         let is_bot_dm = chat.kind == "direct" && !bots.is_empty() && members.len() <= 1;
+        let peer_deleted = chat.kind == "direct" && !is_bot_dm && members.len() < 2;
         let last_message_preview = last_msg.as_ref().map(|m| {
             let title_trimmed = m.title.as_deref().map(str::trim).unwrap_or_default();
             let body_trimmed = m.body.trim();
@@ -238,7 +291,8 @@ async fn load_chat_details(
         out.push(serde_json::json!({
         "id": chat.id,
         "kind": chat.kind,
-        "name": chat.name,
+        "peer_deleted": peer_deleted,
+        "name": if peer_deleted { Some("Deleted account".to_owned()) } else { chat.name },
         "avatar_url": chat.avatar_key.map(|_| format!("/api/v1/chats/{}/avatar", chat.id)),
         "governance_mode": chat.governance_mode,
         "owner_id": chat.owner_id,
@@ -381,12 +435,14 @@ async fn join_group(
     Path(chat_id): Path<Uuid>,
     body: Option<Json<JoinGroupRequest>>,
 ) -> ApiResult<Json<serde_json::Value>> {
+    let mut tx = state.db.begin().await?;
+    lock_chat(&mut tx, chat_id).await?;
     let chat: ChatRow = sqlx::query_as(
         "SELECT id, kind, name, avatar_key, governance_mode, owner_id, is_private, created_at, updated_at
          FROM chats WHERE id = $1 AND kind = 'group'",
     )
     .bind(chat_id)
-    .fetch_optional(&state.db)
+    .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(|| ApiError::not_found("Group not found"))?;
 
@@ -395,14 +451,14 @@ async fn join_group(
     )
     .bind(chat_id)
     .bind(auth.id)
-    .fetch_one(&state.db)
+    .fetch_one(&mut *tx)
     .await?;
     if !already {
         let from_message_id = body.and_then(|Json(req)| req.from_message_id);
         let allowed = !chat.is_private
             || (from_message_id.is_some()
                 && super::bots::has_shared_access(
-                    &state.db,
+                    &mut *tx,
                     auth.id,
                     "group",
                     chat_id,
@@ -413,13 +469,19 @@ async fn join_group(
             return Err(ApiError::forbidden("This group is private"));
         }
         sqlx::query(
-            "INSERT INTO chat_members (chat_id, user_id, is_founder)
-             VALUES ($1, $2, FALSE) ON CONFLICT DO NOTHING",
+            "INSERT INTO chat_members (chat_id, user_id, is_founder,joined_at,last_read_at)
+             VALUES ($1, $2, FALSE,statement_timestamp(),statement_timestamp()) ON CONFLICT DO NOTHING",
         )
         .bind(chat_id)
         .bind(auth.id)
-        .execute(&state.db)
+        .execute(&mut *tx)
         .await?;
+    }
+    tx.commit().await?;
+    if !already {
+        if chat.governance_mode == "communist" {
+            super::votes::membership_changed(&state, &[chat_id]).await;
+        }
         let members = chat_member_ids(&state.db, chat_id).await?;
         state
             .ws
@@ -694,12 +756,35 @@ async fn mark_chat_read(
     Query(query): Query<ReadCursor>,
 ) -> ApiResult<Json<serde_json::Value>> {
     require_membership(&state.db, chat_id, auth.id).await?;
-    let at:Option<chrono::DateTime<Utc>>=sqlx::query_scalar(
-      "UPDATE chat_members SET last_read_at=GREATEST(last_read_at,
-       CASE WHEN $3::uuid IS NULL THEN NOW() ELSE (SELECT created_at FROM messages WHERE id=$3 AND chat_id=$1) END)
-       WHERE chat_id=$1 AND user_id=$2 RETURNING last_read_at")
-       .bind(chat_id).bind(auth.id).bind(query.through).fetch_optional(&state.db).await?;
-    if let Some(at) = at {
+    let mut tx = state.db.begin().await?;
+    // Capture only visible messages, even when another send is waiting to commit.
+    let boundary: Option<chrono::DateTime<Utc>> = sqlx::query_scalar(
+        "SELECT created_at FROM messages WHERE chat_id=$1 AND ($2::uuid IS NULL OR id=$2)
+         ORDER BY created_at DESC,id DESC LIMIT 1",
+    )
+    .bind(chat_id)
+    .bind(query.through)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let previous: chrono::DateTime<Utc> = sqlx::query_scalar(
+        "SELECT last_read_at FROM chat_members WHERE chat_id=$1 AND user_id=$2 FOR UPDATE",
+    )
+    .bind(chat_id)
+    .bind(auth.id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| ApiError::forbidden("Chat membership required"))?;
+    let at = previous.max(boundary.unwrap_or(previous));
+    if at > previous {
+        sqlx::query("UPDATE chat_members SET last_read_at=$3 WHERE chat_id=$1 AND user_id=$2")
+            .bind(chat_id)
+            .bind(auth.id)
+            .bind(at)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    if at > previous {
         let members = chat_member_ids(&state.db, chat_id).await?;
         state
             .ws
@@ -710,7 +795,7 @@ async fn mark_chat_read(
             )
             .await;
     }
-    Ok(Json(serde_json::json!({"ok":true})))
+    Ok(Json(serde_json::json!({"ok":true,"at":at})))
 }
 
 #[derive(Deserialize)]
@@ -1194,6 +1279,9 @@ async fn leave_group(
         delete_locked(&mut tx, chat_id).await?;
     }
     tx.commit().await?;
+    if gov == "communist" && remaining.0 > 0 {
+        super::votes::membership_changed(&state, &[chat_id]).await;
+    }
 
     state
         .ws
@@ -1317,12 +1405,13 @@ async fn message_body(
     if msg.shares.len() > 10 {
         return Err(ApiError::validation("Too many shared cards in one message"));
     }
+    lock_files(db, chat, &msg.attachments).await?;
     let rows: Vec<serde_json::Value> = sqlx::query_scalar(
         "SELECT jsonb_build_object('id',id,'filename',filename,'content_type',content_type,
          'size_bytes',size_bytes,'url','/api/v1/files/'||id::text)
          FROM files WHERE id=ANY($1) AND uploader_id=$2 AND chat_id=$3
-         AND (expires_at IS NULL OR expires_at>NOW())
-         ORDER BY array_position($1,id) FOR SHARE",
+         AND (expires_at IS NULL OR expires_at>clock_timestamp())
+         ORDER BY array_position($1,id)",
     )
     .bind(&msg.attachments)
     .bind(author)
@@ -1390,7 +1479,7 @@ async fn message_body(
     ))
 }
 
-async fn message_json(
+pub(super) async fn message_json(
     db: &mut sqlx::PgConnection,
     chat: Uuid,
     id: Uuid,
@@ -1452,6 +1541,8 @@ async fn send_message(
 ) -> ApiResult<Json<serde_json::Value>> {
     require_membership(&state.db, chat_id, auth.id).await?;
     let mut tx = state.db.begin().await?;
+    lock_sendable_chat(&mut tx, chat_id).await?;
+    require_membership(&mut *tx, chat_id, auth.id).await?;
     let msg_id = Uuid::now_v7();
     if let Some(key) = req.client_id
         && let Some(id) = reserve_send(&mut tx, key, auth.id, chat_id, msg_id).await?
@@ -1475,18 +1566,13 @@ async fn send_message(
             .bind(target).bind(chat_id).bind(auth.id).fetch_optional(&mut *tx).await?
             .ok_or_else(||ApiError::not_found("Original message no longer available"))?;
     }
-    sqlx::query("INSERT INTO messages (id,chat_id,sender_user_id,body,attachments,shares,reply) VALUES ($1,$2,$3,$4,$5,$6,$7)")
-        .bind(msg_id).bind(chat_id).bind(auth.id).bind(&body).bind(attachments).bind(shares).bind(req.reply)
+    let created = next_message_time(&mut tx, chat_id).await?;
+    sqlx::query("INSERT INTO messages (id,chat_id,sender_user_id,body,attachments,shares,reply,created_at,updated_at)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$8)")
+        .bind(msg_id).bind(chat_id).bind(auth.id).bind(&body).bind(attachments).bind(shares).bind(req.reply).bind(created)
         .execute(&mut *tx).await?;
-    sqlx::query("UPDATE chats SET updated_at=NOW() WHERE id=$1")
-        .bind(chat_id)
-        .execute(&mut *tx)
-        .await?;
     let payload = message_json(&mut tx, chat_id, msg_id).await?;
-    let sender_name = payload["sender_name"]
-        .as_str()
-        .unwrap_or_default()
-        .to_owned();
+    crate::push::queue_message(&mut tx, chat_id, msg_id, "normal", None).await?;
     let members: Vec<Uuid> =
         sqlx::query_scalar("SELECT user_id FROM chat_members WHERE chat_id=$1")
             .bind(chat_id)
@@ -1500,25 +1586,6 @@ async fn send_message(
         tracing::warn!(id=%msg_id,code=e.code,"Message stored but live update deferred");
     }
 
-    let push_targets: Vec<Uuid> = members.into_iter().filter(|uid| *uid != auth.id).collect();
-    if !push_targets.is_empty() {
-        let push = state.push.clone();
-        let db = state.db.clone();
-        let preview = super::bots::plain_push_preview(&body, "");
-        let sender_title = sender_name.clone();
-        tokio::spawn(async move {
-            push.notify_users(
-                &db,
-                &push_targets,
-                "message.created",
-                chat_id,
-                msg_id,
-                Some((&sender_title, &preview)),
-            )
-            .await;
-        });
-    }
-
     Ok(Json(payload))
 }
 
@@ -1530,6 +1597,8 @@ async fn edit_message(
 ) -> ApiResult<Json<serde_json::Value>> {
     require_membership(&state.db, chat, auth.id).await?;
     let mut tx = state.db.begin().await?;
+    lock_chat(&mut tx, chat).await?;
+    require_membership(&mut *tx, chat, auth.id).await?;
     let (body, attachments, shares) = message_body(&mut tx, chat, auth.id, msg).await?;
     let previous = own_attachments(&mut tx, chat, id, auth.id).await?;
     let changed=sqlx::query("UPDATE messages SET body=$1, attachments=$2, shares=$3, edited_at=clock_timestamp(),updated_at=clock_timestamp()
@@ -1564,6 +1633,21 @@ async fn own_attachments(
         .ok_or_else(||ApiError::forbidden("Only the author can change this message"))
 }
 
+pub(super) async fn lock_files(
+    db: &mut sqlx::PgConnection,
+    chat: Uuid,
+    ids: &[Uuid],
+) -> ApiResult<()> {
+    if !ids.is_empty() {
+        sqlx::query("SELECT id FROM files WHERE chat_id=$1 AND id=ANY($2) ORDER BY id FOR UPDATE")
+            .bind(chat)
+            .bind(ids)
+            .execute(db)
+            .await?;
+    }
+    Ok(())
+}
+
 async fn expire_removed(
     db: &mut sqlx::PgConnection,
     chat: Uuid,
@@ -1573,15 +1657,21 @@ async fn expire_removed(
     if image.is_none() && previous.as_array().is_none_or(Vec::is_empty) {
         return Ok(());
     }
+    let mut ids: Vec<Uuid> = previous
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|a| a["id"].as_str()?.parse().ok())
+        .collect();
+    ids.extend(image);
+    lock_files(db, chat, &ids).await?;
     sqlx::query(
-        "UPDATE files f SET expires_at=NOW() WHERE f.chat_id=$1
-      AND (f.id=$3 OR f.id IN (SELECT (a->>'id')::uuid FROM jsonb_array_elements($2) a))
-      AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.chat_id=$1
-          AND (m.image_file=f.id OR m.attachments @> jsonb_build_array(jsonb_build_object('id', f.id))))",
+        "UPDATE files f SET expires_at=NOW() WHERE f.chat_id=$1 AND f.id=ANY($2)
+          AND NOT EXISTS (SELECT FROM messages m WHERE m.chat_id=$1
+           AND (m.image_file=f.id OR m.attachments @> jsonb_build_array(jsonb_build_object('id', f.id))))",
     )
     .bind(chat)
-    .bind(previous)
-    .bind(image)
+    .bind(ids)
     .execute(db)
     .await?;
     Ok(())
@@ -1627,6 +1717,7 @@ async fn delete_message(
 ) -> ApiResult<Json<serde_json::Value>> {
     require_membership(&state.db, chat, auth.id).await?;
     let mut tx = state.db.begin().await?;
+    lock_chat(&mut tx, chat).await?;
     remove_message(&mut tx, chat, id, auth.id).await?;
     tx.commit().await?;
     let members = chat_member_ids(&state.db, chat).await?;
@@ -1776,6 +1867,66 @@ mod tests {
                 .await?;
         assert_eq!(expired, [image]);
         tx.rollback().await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL database in DATABASE_URL"]
+    async fn cleanup_rechecks_after_waiting_for_a_reused_file() -> ApiResult<()> {
+        let db = sqlx::PgPool::connect(&std::env::var("DATABASE_URL").unwrap()).await?;
+        sqlx::migrate!("./migrations").run(&db).await.unwrap();
+        let (chat, file, message) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        let mut setup = db.begin().await?;
+        sqlx::query("INSERT INTO chats(id,kind,governance_mode) VALUES($1,'group','communist')")
+            .bind(chat)
+            .execute(&mut *setup)
+            .await?;
+        sqlx::query(
+            "INSERT INTO files(id,chat_id,storage_key,filename,content_type,size_bytes)
+            VALUES($1,$2,$3,'pic.png','image/png',4)",
+        )
+        .bind(file)
+        .bind(chat)
+        .bind(file.to_string())
+        .execute(&mut *setup)
+        .await?;
+        setup.commit().await?;
+
+        let mut send = db.begin().await?;
+        let mut cleanup = db.begin().await?;
+        lock_files(&mut send, chat, &[file]).await?;
+        let attachments = serde_json::json!([{"id":file}]);
+        sqlx::query("INSERT INTO messages(id,chat_id,attachments) VALUES($1,$2,$3)")
+            .bind(message)
+            .bind(chat)
+            .bind(&attachments)
+            .execute(&mut *send)
+            .await?;
+        let release = async {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            send.commit().await
+        };
+        let (expired, committed) = tokio::join!(
+            expire_removed(&mut cleanup, chat, attachments, None),
+            release
+        );
+        committed?;
+        expired?;
+        let available: bool =
+            sqlx::query_scalar("SELECT expires_at IS NULL FROM files WHERE id=$1")
+                .bind(file)
+                .fetch_one(&mut *cleanup)
+                .await?;
+        sqlx::query("DELETE FROM chats WHERE id=$1")
+            .bind(chat)
+            .execute(&mut *cleanup)
+            .await?;
+        sqlx::query("DELETE FROM files WHERE id=$1")
+            .bind(file)
+            .execute(&mut *cleanup)
+            .await?;
+        cleanup.commit().await?;
+        assert!(available);
+        Ok(())
     }
 
     #[tokio::test]

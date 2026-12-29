@@ -1,5 +1,5 @@
 use axum::body::Body;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::Response;
 use axum::http::header::CONTENT_TYPE;
 use axum::routing::{delete, get, patch};
@@ -319,7 +319,7 @@ async fn delete_user(
 ) -> ApiResult<Json<serde_json::Value>> {
     let mut tx = state.db.begin().await?;
     let target: Option<(bool,)> =
-        sqlx::query_as("SELECT is_root FROM users WHERE id = $1 FOR UPDATE")
+        sqlx::query_as("SELECT is_root FROM users WHERE id = $1 FOR NO KEY UPDATE")
             .bind(user_id)
             .fetch_optional(&mut *tx)
             .await?;
@@ -342,6 +342,22 @@ async fn delete_user(
             .bind(user_id)
             .fetch_all(&mut *tx)
             .await?;
+    let chat_ids: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT c.id FROM chats c WHERE EXISTS (SELECT FROM chat_members m WHERE m.chat_id=c.id AND m.user_id=$1)
+           OR EXISTS (SELECT FROM chat_bots b WHERE b.chat_id=c.id AND b.bot_id=ANY($2) AND c.kind='direct')
+         ORDER BY c.id FOR UPDATE"
+    ).bind(user_id).bind(&ids).fetch_all(&mut *tx).await?;
+    sqlx::query("SELECT id FROM users WHERE id=$1 FOR UPDATE")
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+    let peers: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT DISTINCT user_id FROM chat_members WHERE chat_id=ANY($1) AND user_id<>$2",
+    )
+    .bind(&chat_ids)
+    .bind(user_id)
+    .fetch_all(&mut *tx)
+    .await?;
     let mut removed = Vec::new();
     for id in ids {
         removed.push(super::bots::remove_bot(&mut tx, id).await?);
@@ -350,12 +366,41 @@ async fn delete_user(
         .bind(user_id)
         .execute(&mut *tx)
         .await?;
-    sqlx::query("DELETE FROM users WHERE id = $1")
-        .bind(user_id)
-        .execute(&mut *tx)
-        .await?;
+    let empty_bot_chats:Vec<Uuid>=sqlx::query_scalar(
+        "SELECT c.id FROM chats c JOIN chat_members m ON c.id=m.chat_id
+         WHERE c.kind='direct' AND c.direct_key LIKE 'bot:%' AND m.user_id=$1
+           AND NOT EXISTS (SELECT FROM chat_members peer WHERE peer.chat_id=c.id AND peer.user_id<>$1)"
+    ).bind(user_id).fetch_all(&mut *tx).await?;
+    for chat in empty_bot_chats {
+        super::chats::delete_locked(&mut tx, chat).await?;
+    }
+    sqlx::query(
+        "UPDATE files f SET expires_at=clock_timestamp()
+        WHERE uploader_id=$1 AND chat_id IS NULL AND NOT EXISTS
+         (SELECT FROM messages m WHERE m.image_file=f.id OR
+            m.attachments @> jsonb_build_array(jsonb_build_object('id', f.id)))",
+    )
+    .bind(user_id)
+    .execute(&mut *tx)
+    .await?;
+    let calls = super::calls::detach_account(&mut tx, user_id).await?;
+    let avatar: Option<String> =
+        sqlx::query_scalar("DELETE FROM users WHERE id=$1 RETURNING avatar_key")
+            .bind(user_id)
+            .fetch_one(&mut *tx)
+            .await?;
+    if let Some(key) = avatar {
+        super::users::retire_avatar(&mut tx, &key).await?;
+    }
+    let updates = super::calls::refresh_detached(&mut tx, calls).await?;
     tx.commit().await?;
     state.ws.disconnect(user_id);
+    super::calls::broadcast_detached(&state, updates, user_id).await;
+    super::votes::membership_changed(&state, &chat_ids).await;
+    state
+        .ws
+        .broadcast_to(&peers, "sync.required", serde_json::json!({}))
+        .await;
     for bot in removed {
         super::bots::notify_removed(&state, bot).await;
     }
@@ -371,7 +416,31 @@ async fn delete_user(
     Ok(Json(serde_json::json!({ "status": "deleted" })))
 }
 
-#[derive(sqlx::FromRow)]
+#[derive(Deserialize)]
+struct ListPage {
+    before: Option<chrono::DateTime<Utc>>,
+    before_id: Option<Uuid>,
+    limit: Option<i64>,
+    #[serde(default)]
+    q: String,
+}
+
+impl ListPage {
+    fn validate(&self) -> ApiResult<()> {
+        if self.before.is_some() != self.before_id.is_some() {
+            return Err(ApiError::validation("Use before and before_id together"));
+        }
+        if self.q.chars().count() > 128 || self.q.contains('\0') {
+            return Err(ApiError::validation("Invalid list search query"));
+        }
+        if self.limit.is_some_and(|n| !(1..=100).contains(&n)) {
+            return Err(ApiError::validation("Page limit must be between 1 and 100"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(sqlx::FromRow, serde::Serialize)]
 struct InviteRow {
     id: Uuid,
     code_preview: String,
@@ -384,28 +453,22 @@ struct InviteRow {
 async fn list_invites(
     State(state): State<AppState>,
     RootUser(_root): RootUser,
-) -> ApiResult<Json<Vec<serde_json::Value>>> {
-    let rows: Vec<InviteRow> = sqlx::query_as(
+    Query(page): Query<ListPage>,
+) -> ApiResult<Json<Vec<InviteRow>>> {
+    page.validate()?;
+    let rows = sqlx::query_as(
         "SELECT id, code_preview, used_by, used_at, expires_at, created_at
-         FROM invites ORDER BY created_at DESC LIMIT 100",
+         FROM invites WHERE ($1::timestamptz IS NULL OR (created_at,id)<($1,$2))
+           AND ($3='' OR strpos(lower(concat_ws(' ',id,code_preview)),lower($3))>0)
+         ORDER BY created_at DESC,id DESC LIMIT $4",
     )
+    .bind(page.before)
+    .bind(page.before_id)
+    .bind(page.q.trim())
+    .bind(page.limit.unwrap_or(100))
     .fetch_all(&state.db)
     .await?;
-
-    Ok(Json(
-        rows.into_iter()
-            .map(|i| {
-                serde_json::json!({
-                    "id": i.id,
-                    "code_preview": i.code_preview,
-                    "used_by": i.used_by,
-                    "used_at": i.used_at,
-                    "expires_at": i.expires_at,
-                    "created_at": i.created_at,
-                })
-            })
-            .collect(),
-    ))
+    Ok(Json(rows))
 }
 
 #[derive(Deserialize, Default)]
@@ -479,42 +542,36 @@ async fn delete_invite(
     Ok(Json(serde_json::json!({ "status": "deleted" })))
 }
 
+#[derive(sqlx::FromRow, serde::Serialize)]
+struct AdminChatRow {
+    id: Uuid,
+    kind: String,
+    name: Option<String>,
+    governance_mode: String,
+    member_count: i64,
+    created_at: chrono::DateTime<Utc>,
+}
+
 async fn list_chats(
     State(state): State<AppState>,
     RootUser(_root): RootUser,
-) -> ApiResult<Json<Vec<serde_json::Value>>> {
-    let rows: Vec<(
-        Uuid,
-        String,
-        Option<String>,
-        String,
-        i64,
-        chrono::DateTime<Utc>,
-    )> = sqlx::query_as(
-        "SELECT c.id, c.kind, c.name, c.governance_mode, COUNT(cm.user_id), c.created_at
-             FROM chats c
-             LEFT JOIN chat_members cm ON cm.chat_id = c.id
-             GROUP BY c.id
-             ORDER BY c.created_at DESC
-             LIMIT 100",
+    Query(page): Query<ListPage>,
+) -> ApiResult<Json<Vec<AdminChatRow>>> {
+    page.validate()?;
+    let rows = sqlx::query_as(
+        "SELECT c.id,c.kind,c.name,c.governance_mode,c.created_at,
+                (SELECT count(*) FROM chat_members cm WHERE cm.chat_id=c.id) AS member_count
+         FROM chats c WHERE ($1::timestamptz IS NULL OR (c.created_at,c.id)<($1,$2))
+           AND ($3='' OR strpos(lower(concat_ws(' ',c.id,c.name)),lower($3))>0)
+         ORDER BY c.created_at DESC,c.id DESC LIMIT $4",
     )
+    .bind(page.before)
+    .bind(page.before_id)
+    .bind(page.q.trim())
+    .bind(page.limit.unwrap_or(100))
     .fetch_all(&state.db)
     .await?;
-
-    Ok(Json(
-        rows.into_iter()
-            .map(|(id, kind, name, gov, members, created_at)| {
-                serde_json::json!({
-                    "id": id,
-                    "kind": kind,
-                    "name": name,
-                    "governance_mode": gov,
-                    "member_count": members,
-                    "created_at": created_at,
-                })
-            })
-            .collect(),
-    ))
+    Ok(Json(rows))
 }
 
 async fn delete_chat(
@@ -537,30 +594,34 @@ async fn delete_chat(
     Ok(Json(serde_json::json!({ "status": "deleted" })))
 }
 
+#[derive(sqlx::FromRow, serde::Serialize)]
+struct AdminBotRow {
+    id: Uuid,
+    name: String,
+    owner_id: Uuid,
+    username: String,
+    created_at: chrono::DateTime<Utc>,
+}
+
 async fn list_bots(
     State(state): State<AppState>,
     RootUser(_root): RootUser,
-) -> ApiResult<Json<Vec<serde_json::Value>>> {
-    let rows: Vec<(Uuid, String, Uuid, String, chrono::DateTime<Utc>)> = sqlx::query_as(
+    Query(page): Query<ListPage>,
+) -> ApiResult<Json<Vec<AdminBotRow>>> {
+    page.validate()?;
+    let rows = sqlx::query_as(
         "SELECT id, name, owner_id, username, created_at
-         FROM bots ORDER BY created_at DESC LIMIT 100",
+         FROM bots WHERE ($1::timestamptz IS NULL OR (created_at,id)<($1,$2))
+           AND ($3='' OR strpos(lower(concat_ws(' ',id,name,'@'||username)),lower($3))>0)
+         ORDER BY created_at DESC,id DESC LIMIT $4",
     )
+    .bind(page.before)
+    .bind(page.before_id)
+    .bind(page.q.trim())
+    .bind(page.limit.unwrap_or(100))
     .fetch_all(&state.db)
     .await?;
-
-    Ok(Json(
-        rows.into_iter()
-            .map(|(id, name, owner_id, username, created_at)| {
-                serde_json::json!({
-                    "id": id,
-                    "name": name,
-                    "owner_id": owner_id,
-                    "username": username,
-                    "created_at": created_at,
-                })
-            })
-            .collect(),
-    ))
+    Ok(Json(rows))
 }
 
 async fn delete_bot(

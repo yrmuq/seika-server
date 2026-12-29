@@ -98,7 +98,7 @@ async fn handle_socket(
     let was_online = state.ws.is_online(user_id);
     let (conn_id, mut rx) = state.ws.register(user_id);
     if !was_online {
-        super::users::notify_contacts(&state, user_id).await;
+        let _ = super::users::notify_presence(&state.db, &state.ws, &[user_id], true).await;
     }
     let (mut sender, mut receiver) = socket.split();
 
@@ -139,7 +139,7 @@ async fn handle_socket(
             .bind(user_id)
             .execute(&state.db)
             .await;
-        super::users::notify_contacts(&state, user_id).await;
+        let _ = super::users::notify_presence(&state.db, &state.ws, &[user_id], true).await;
     }
 }
 
