@@ -1,0 +1,27 @@
+name: Verify main candidate
+
+on:
+  push:
+    branches: [dev]
+  workflow_dispatch:
+    inputs:
+      candidate:
+        description: Exact merge commit to verify
+        type: string
+        required: true
+
+permissions: {}
+
+jobs:
+  verify:
+    if: >-
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      github.event.head_commit.message == 'Merge main candidate into dev'
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+      statuses: write
+    uses: yrmuq/.github/.github/workflows/promote.yml@main
+    with:
+      candidate: ${{ inputs.candidate || '' }}
