@@ -4,6 +4,7 @@
 
 - Compute last_message_is_mine per viewer from the same visible message as the chat preview. Calls and empty chats never get delivery marks.
 
+- Check optional mobile edit and clear timestamps under the chat lock after resolving existing send receipts. Repeated group requests with one client ID must not create duplicates.
 - Reserve optional client UUIDv7 message receipts atomically with the message. Preserve acknowledgements across deletion without exposing cleared content.
 - Bind challenges and access tokens to the refresh session. Rotate its token in place, remove push registrations and end sessions on credential resets.
 - Preserve standalone private uploads while their owner exists. Queue orphaned private files and avatars when deleting the account. Reclaim unreferenced chat uploads after seven days and schedule deleted chats’ files for retryable removal.

@@ -611,6 +611,7 @@ fn default_true() -> bool {
 
 #[derive(Deserialize)]
 struct CreateGroupRequest {
+    client_id: Option<Uuid>,
     name: String,
     governance_mode: String, // "owner" | "communist"
     #[serde(default)]
@@ -619,6 +620,38 @@ struct CreateGroupRequest {
     bot_ids: Vec<Uuid>,
     #[serde(default = "default_true")]
     is_private: bool,
+}
+
+async fn reserve_group(
+    db: &mut sqlx::PgConnection,
+    client: Uuid,
+    author: Uuid,
+    group: Uuid,
+) -> ApiResult<Option<Uuid>> {
+    if client.get_version_num() != 7 {
+        return Err(ApiError::validation("client_id must be UUIDv7"));
+    }
+    let inserted = sqlx::query(
+        "INSERT INTO audit_logs(id,actor_id,action,target_type,target_id,details)
+         VALUES($1,$2,'group.created','chat',$3,'{}') ON CONFLICT(id) DO NOTHING",
+    )
+    .bind(client)
+    .bind(author)
+    .bind(group.to_string())
+    .execute(&mut *db)
+    .await?;
+    if inserted.rows_affected() == 1 {
+        return Ok(None);
+    }
+    let previous: Uuid = sqlx::query_scalar(
+        "SELECT target_id::uuid FROM audit_logs WHERE id=$1 AND actor_id=$2 AND action='group.created'",
+    )
+    .bind(client)
+    .bind(author)
+    .fetch_optional(db)
+    .await?
+    .ok_or_else(|| ApiError::validation("client_id already in use"))?;
+    Ok(Some(previous))
 }
 
 async fn create_group(
@@ -648,6 +681,12 @@ async fn create_group(
     }
 
     let mut tx = state.db.begin().await?;
+    if let Some(client) = req.client_id
+        && let Some(previous) = reserve_group(&mut tx, client, auth.id, chat_id).await?
+    {
+        tx.rollback().await?;
+        return get_chat(State(state), AuthenticatedUser(auth), Path(previous)).await;
+    }
     sqlx::query(
         "INSERT INTO chats (id, kind, name, governance_mode, owner_id, is_private)
          VALUES ($1, 'group', $2, $3, $4, $5)",
@@ -1372,6 +1411,7 @@ struct ShareRef {
 
 #[derive(Deserialize)]
 struct MessageBody {
+    expected_edited_at: Option<String>,
     #[serde(default)]
     body: String,
     #[serde(default)]
@@ -1381,10 +1421,38 @@ struct MessageBody {
 }
 #[derive(Deserialize)]
 struct SendMessageRequest {
+    expected_cleared_at: Option<String>,
     client_id: Option<Uuid>,
     #[serde(flatten)]
     message: MessageBody,
     reply: Option<Uuid>,
+}
+
+// Older clients omit the precondition. An empty value explicitly expects no previous change.
+fn check_version(
+    expected: Option<&str>,
+    current: Option<chrono::DateTime<Utc>>,
+    code: &'static str,
+    reason: &'static str,
+) -> ApiResult<()> {
+    let Some(value) = expected else { return Ok(()) };
+    let expected = if value.is_empty() {
+        None
+    } else {
+        Some(
+            value
+                .parse::<chrono::DateTime<Utc>>()
+                .map_err(|_| ApiError::validation("Invalid message version"))?,
+        )
+    };
+    if current != expected {
+        return Err(ApiError::new(
+            axum::http::StatusCode::CONFLICT,
+            code,
+            reason,
+        ));
+    }
+    Ok(())
 }
 
 async fn message_body(
@@ -1560,6 +1628,21 @@ async fn send_message(
             None => serde_json::json!({"id":id,"chat_id":chat_id,"removed":true}),
         }));
     }
+    if let Some(expected) = req.expected_cleared_at.as_deref() {
+        let cleared = sqlx::query_scalar(
+            "SELECT cleared_at FROM chat_members WHERE chat_id=$1 AND user_id=$2 FOR UPDATE",
+        )
+        .bind(chat_id)
+        .bind(auth.id)
+        .fetch_one(&mut *tx)
+        .await?;
+        check_version(
+            Some(expected),
+            cleared,
+            "SEIKA-SRV-2011",
+            "Chat was cleared before sending",
+        )?;
+    }
     let (body, attachments, shares) = message_body(&mut tx, chat_id, auth.id, req.message).await?;
     if let Some(target) = req.reply {
         sqlx::query("SELECT id FROM messages WHERE id=$1 AND chat_id=$2 AND call_history IS NULL AND created_at > COALESCE((SELECT cleared_at FROM chat_members WHERE chat_id=$2 AND user_id=$3),'-infinity') FOR KEY SHARE")
@@ -1599,9 +1682,16 @@ async fn edit_message(
     let mut tx = state.db.begin().await?;
     lock_chat(&mut tx, chat).await?;
     require_membership(&mut *tx, chat, auth.id).await?;
+    let (previous, edited_at) = own_attachments(&mut tx, chat, id, auth.id).await?;
+    check_version(
+        msg.expected_edited_at.as_deref(),
+        edited_at,
+        "SEIKA-SRV-2010",
+        "Message changed since editing began",
+    )?;
     let (body, attachments, shares) = message_body(&mut tx, chat, auth.id, msg).await?;
-    let previous = own_attachments(&mut tx, chat, id, auth.id).await?;
-    let changed=sqlx::query("UPDATE messages SET body=$1, attachments=$2, shares=$3, edited_at=clock_timestamp(),updated_at=clock_timestamp()
+    let changed=sqlx::query("UPDATE messages SET body=$1, attachments=$2, shares=$3,
+        edited_at=GREATEST(clock_timestamp(),edited_at+interval '1 microsecond'),updated_at=clock_timestamp()
         WHERE id=$4 AND created_at > clock_timestamp()-interval '3 hours'")
         .bind(body).bind(attachments).bind(shares).bind(id).execute(&mut *tx).await?;
     if changed.rows_affected() == 0 {
@@ -1625,8 +1715,8 @@ async fn own_attachments(
     chat: Uuid,
     id: Uuid,
     author: Uuid,
-) -> ApiResult<serde_json::Value> {
-    sqlx::query_scalar("SELECT attachments FROM messages WHERE chat_id=$1 AND id=$2 AND sender_user_id=$3 AND call_history IS NULL AND sender_bot_id IS NULL
+) -> ApiResult<(serde_json::Value, Option<chrono::DateTime<Utc>>)> {
+    sqlx::query_as("SELECT attachments, edited_at FROM messages WHERE chat_id=$1 AND id=$2 AND sender_user_id=$3 AND call_history IS NULL AND sender_bot_id IS NULL
         AND created_at > COALESCE((SELECT cleared_at FROM chat_members WHERE chat_id=$1 AND user_id=$3),'-infinity')
         FOR UPDATE")
         .bind(chat).bind(id).bind(author).fetch_optional(db).await?
@@ -1750,6 +1840,29 @@ pub(super) async fn delete_locked(db: &mut sqlx::PgConnection, chat: Uuid) -> Ap
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mobile_preconditions_distinguish_omission_from_empty_and_compare_instants() {
+        let now = "2026-02-01T10:00:00.345678Z"
+            .parse::<chrono::DateTime<Utc>>()
+            .unwrap();
+        let test =
+            |expected, current| check_version(expected, current, "SEIKA-SRV-2010", "changed");
+        assert!(test(None, Some(now)).is_ok());
+        assert!(test(Some(""), None).is_ok());
+        assert!(test(Some("2026-02-01T11:00:00.345678+01:00"), Some(now)).is_ok());
+        for v in ["", "2026-02-01T10:00:00.345677Z"] {
+            assert_eq!(
+                test(Some(v), Some(now)).unwrap_err().status,
+                axum::http::StatusCode::CONFLICT
+            );
+        }
+        assert!(test(Some("invalid"), Some(now)).is_err());
+        let request: SendMessageRequest =
+            serde_json::from_str(r#"{"body":"ok","expected_cleared_at":""}"#).unwrap();
+        assert_eq!(request.expected_cleared_at.as_deref(), Some(""));
+        assert_eq!(request.message.body, "ok");
+    }
 
     #[tokio::test]
     #[ignore = "requires a disposable PostgreSQL database in DATABASE_URL"]
@@ -1943,6 +2056,22 @@ mod tests {
         let key = Uuid::now_v7();
         let chat = Uuid::now_v7();
         let message = Uuid::now_v7();
+        let create = Uuid::now_v7();
+        assert_eq!(
+            reserve_group(&mut tx, create, user, chat).await.unwrap(),
+            None
+        );
+        assert_eq!(
+            reserve_group(&mut tx, create, user, Uuid::now_v7())
+                .await
+                .unwrap(),
+            Some(chat)
+        );
+        assert!(
+            reserve_send(&mut tx, create, user, chat, message)
+                .await
+                .is_err()
+        );
         assert_eq!(
             reserve_send(&mut tx, key, user, chat, message)
                 .await

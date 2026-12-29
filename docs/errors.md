@@ -22,6 +22,8 @@
 | `SEIKA-SRV-2007` | Direct mutation is forbidden in a communist-mode group; initiate a vote instead. |
 | `SEIKA-SRV-2008` | Three hours have elapsed since the author sent the message. |
 | `SEIKA-SRV-2009` | The other account in this direct chat was deleted. New messages and calls are unavailable. |
+| `SEIKA-SRV-2010` | A message changed while it was being edited. Review the current version before saving. |
+| `SEIKA-SRV-2011` | The chat was cleared after a message was queued. Restore it to a draft before sending again. |
 | `SEIKA-SRV-3001` | Uploaded file or avatar exceeds `MAX_FILE_SIZE_MB` or has an unsupported format. |
 | `SEIKA-SRV-3002` | Storage backend read, write, encryption, or deletion failure. |
 | `SEIKA-SRV-3003` | Database access failed while selecting or retiring expired storage objects. Cleanup will retry. |

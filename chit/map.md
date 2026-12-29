@@ -11,6 +11,7 @@
 - `src/webhooks.rs` — Link button (`sign`, `url`) and HTTP(S) URL validation for inbound bot messages. `src/routes/bots.rs` issues and rotates bot tokens and handles JSON/multipart inbound posts (with optional inline `attachments` and `image_file` uploads). Migration 0009 revokes legacy credentials and stores the normalized token hash.
 - `src/ws.rs` — Real-time WebSocket hub with session revocation, bounded local queues and optional Redis fan-out, expiring per-instance presence snapshots and targeted resync after publish failures.
 - `src/i18n.rs` — UTF-8 INI catalog loader (`languages/English.ini`, `languages/Russian.ini`) with BOM tolerance and English fallback.
+- `src/routes/chats.rs` checks message edit and personal clearance versions and reserves group creation receipts in the existing audit log. See `docs/protocol.md` for client preconditions.
 - `src/routes/chats.rs` builds viewer-specific chat previews and outgoing message flags, checks message deletion rights for authors and bot owners, and expires unreferenced attachments and inline images.
 - `src/routes/` — REST v1 handlers (`health`, `auth`, `users`, `chats`, `votes`, `bots`, `calls`, `admin`).
 - `admin-ui/` — Responsive admin panel with top navigation, a resizable compact menu, live language and theme selection, and a 7/14-day activity graph from the audit log. `src/routes/admin.rs` serves its static resources including Inter, Lucide icons and the shared header and favicon image.
