@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -11,6 +11,62 @@ const EVENTS: &str = "seika:ws:events";
 const PRESENCE: &str = "seika:ws:presence";
 const HEARTBEAT: Duration = Duration::from_secs(10);
 const LEASE: Duration = Duration::from_secs(30);
+const BOT_NOTICE_LIMIT: usize = 4096;
+const BOT_NOTICE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+
+// Keep only delivery hints. History still authorizes each message and bot in PostgreSQL.
+#[derive(Clone, Serialize)]
+pub(crate) struct BotNotice {
+    #[serde(skip)]
+    bot: Uuid,
+    priority: String,
+    collapse: Option<String>,
+    bypass_mute: bool,
+}
+
+#[derive(Default)]
+struct BotNotices {
+    by_id: HashMap<Uuid, BotNotice>,
+    expiry: VecDeque<(Instant, Uuid)>,
+}
+
+impl BotNotices {
+    fn prune(&mut self, now: Instant) {
+        while let Some(&(until, id)) = self.expiry.front() {
+            if until > now && self.expiry.len() <= BOT_NOTICE_LIMIT {
+                break;
+            }
+            self.expiry.pop_front();
+            self.by_id.remove(&id);
+        }
+    }
+
+    fn remember(&mut self, post: &serde_json::Value, now: Instant) {
+        let uuid = |key: &str| post[key].as_str().and_then(|s| s.parse::<Uuid>().ok());
+        let (Some(id), Some(bot)) = (uuid("id"), uuid("sender_bot_id")) else {
+            return;
+        };
+        let Some(priority @ ("silent" | "normal" | "high" | "critical")) =
+            post["priority"].as_str()
+        else {
+            return;
+        };
+        if self.by_id.contains_key(&id) {
+            return;
+        }
+        let notice = BotNotice {
+            bot,
+            priority: priority.to_owned(),
+            collapse: post["collapse"]
+                .as_str()
+                .map(|s| s.chars().take(64).collect()),
+            bypass_mute: priority == "critical" && post["bypass_mute"].as_bool() == Some(true),
+        };
+        self.by_id.insert(id, notice);
+        self.expiry.push_back((now + BOT_NOTICE_TTL, id));
+        self.prune(now);
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WsEvent {
@@ -93,6 +149,7 @@ pub struct WsHub {
     connections: Arc<LocalSockets>,
     redis_client: Option<redis::Client>,
     cluster: Arc<Mutex<Cluster>>,
+    bot_notices: Arc<Mutex<BotNotices>>,
 }
 
 impl WsHub {
@@ -155,6 +212,21 @@ impl WsHub {
     pub fn is_online(&self, user_id: Uuid) -> bool {
         self.connections.contains_key(&user_id)
             || (self.redis_client.is_some() && self.cluster.lock().unwrap().online(user_id))
+    }
+
+    pub(crate) fn remember_bot_post(&self, post: &serde_json::Value) {
+        self.bot_notices
+            .lock()
+            .unwrap()
+            .remember(post, Instant::now());
+    }
+
+    pub(crate) fn bot_notice(&self, id: Uuid, bot: Uuid, critical_push: bool) -> Option<BotNotice> {
+        let mut notices = self.bot_notices.lock().unwrap();
+        notices.prune(Instant::now());
+        let mut notice = notices.by_id.get(&id).filter(|n| n.bot == bot)?.clone();
+        notice.bypass_mute &= critical_push;
+        Some(notice)
     }
 
     pub async fn broadcast_to(
@@ -313,6 +385,11 @@ impl WsHub {
                             if let Ok(env) = serde_json::from_str::<BusEnvelope>(&payload)
                                 && env.origin != self.origin
                             {
+                                if env.event.event_type == "message.created"
+                                    && env.event.payload["sender_bot_id"].is_string()
+                                {
+                                    self.remember_bot_post(&env.event.payload);
+                                }
                                 self.deliver_local(&env.targets, &env.event);
                             }
                         }
@@ -357,6 +434,60 @@ async fn publish(client: &redis::Client, channel: &str, value: &impl Serialize) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovered_bot_notices_require_original_and_current_permission() {
+        let hub = WsHub::default();
+        let (id, bot) = (Uuid::now_v7(), Uuid::now_v7());
+        let mut post = serde_json::json!({"id": id, "sender_bot_id": bot});
+        hub.remember_bot_post(&post);
+        assert!(hub.bot_notice(id, bot, true).is_none());
+        post["priority"] = "critical".into();
+        post["bypass_mute"] = true.into();
+        post["collapse"] = "weather".into();
+        hub.remember_bot_post(&post);
+        assert!(hub.bot_notice(id, Uuid::now_v7(), true).is_none());
+        assert!(!hub.bot_notice(id, bot, false).unwrap().bypass_mute);
+        assert!(hub.bot_notice(id, bot, true).unwrap().bypass_mute);
+
+        for (priority, allowed) in [("critical", false), ("high", true), ("silent", false)] {
+            let id = Uuid::now_v7();
+            post["id"] = id.to_string().into();
+            post["priority"] = priority.into();
+            post["bypass_mute"] = allowed.into();
+            hub.remember_bot_post(&post);
+            let data = serde_json::json!(hub.bot_notice(id, bot, true).unwrap());
+            assert_eq!(
+                data,
+                serde_json::json!({
+                    "priority": priority, "collapse": "weather", "bypass_mute": false
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_bot_events_do_not_extend_expiry_or_consume_extra_slots() {
+        let mut cache = BotNotices::default();
+        let now = Instant::now();
+        let first = Uuid::now_v7();
+        let mut post = serde_json::json!({
+            "id": first, "sender_bot_id": Uuid::now_v7(), "priority": "normal"
+        });
+        cache.remember(&post, now);
+        cache.remember(&post, now + HEARTBEAT);
+        assert_eq!(cache.expiry.len(), 1);
+        cache.prune(now + BOT_NOTICE_TTL);
+        assert!(cache.by_id.is_empty());
+        cache.remember(&post, now);
+        for _ in 0..BOT_NOTICE_LIMIT {
+            post["id"] = Uuid::now_v7().to_string().into();
+            cache.remember(&post, now);
+        }
+        assert!(!cache.by_id.contains_key(&first));
+        assert_eq!(cache.by_id.len(), BOT_NOTICE_LIMIT);
+    }
+
     #[tokio::test]
     async fn slow_reader_does_not_block_another_connection() {
         let hub = WsHub::default();

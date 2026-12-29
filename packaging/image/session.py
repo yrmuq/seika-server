@@ -103,6 +103,8 @@ assert all(item == post for item in repeats)
 bot_messages = "chats/" + bot["dm_chat_id"] + "/messages"
 history = request(bot_messages, token=token)
 assert len(history) == 1 and history[0]["created_at"] == post["created_at"]
+assert history[0]["priority"] == "normal" and not history[0]["bypass_mute"]
+assert "critical_push" not in history[0]
 post_path = bot_messages + "/" + post["id"]
 request(post_path, {"body": "Changed"}, token, method="PATCH", status=403)
 reply = request(bot_messages, {"body": "Thanks", "reply": post["id"]}, token)
@@ -112,6 +114,27 @@ assert receipt == {"id": post["id"], "chat": bot["dm_chat_id"], "removed": True}
 remaining = request(bot_messages, token=token)
 assert [m["id"] for m in remaining] == [reply["id"]]
 assert remaining[0]["reply"] == post["id"] and remaining[0].get("quote") is None
+assert not {"priority", "collapse", "bypass_mute", "critical_push"}.intersection(remaining[0])
+
+
+# A muted or silent post may have no queued push. History should still match its live event.
+def bot_post(priority):
+    sent = request(webhook, {"title": "Forecast", "priority": priority, "collapse": " weather "},
+                   bot["api_token"])
+    return bot_messages + "?id=" + sent["id"]
+
+
+silent = bot_post("silent")
+assert request(silent, token=token)[0]["priority"] == "silent"
+denied = bot_post("critical")
+request("bots/" + bot["id"], {"critical_push": True}, token, method="PATCH")
+assert request(denied, token=token)[0]["bypass_mute"] is False
+allowed = bot_post("critical")
+critical = request(allowed, token=token)[0]
+assert critical["priority"] == "critical" and critical["collapse"] == "weather"
+assert critical["bypass_mute"] is True and request(bot_messages, token=token)[-1] == critical
+request("bots/" + bot["id"], {"critical_push": False}, token, method="PATCH")
+assert request(allowed, token=token)[0]["bypass_mute"] is False
 request("bots/" + bot["id"], token=root, base=ADMIN, method="DELETE")
 assert all(r["id"] != bot["dm_chat_id"] for r in request("chats", token=token))
 # An insert between pages must not shift older chats off the list.

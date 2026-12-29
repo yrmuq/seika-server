@@ -30,6 +30,7 @@
 - Keep the reply target ID when the original disappears so clients can distinguish a deleted quote from a standalone message.
 - A bot owner can delete visible bot posts only in their own direct chat with that bot. Only human authors can edit their own messages. Keep files referenced by any remaining attachment or inline image.
 - Schedule notifications with the original write and recheck registration, content, mute and read state at delivery. An idle desktop can stay online while its owner uses another device.
+- Preserve bot notification priority and collapse keys when a client recovers recent messages. A missing priority is unknown. A critical post may bypass mute only if the owner allowed it at publication and still allows it at recovery.
 - Require an explicit gender choice for new users. Return the value only to the account owner and use grammatical forms for the last-seen status in direct chats.
 - Keep manual unread separate from `last_read_at` and filter cleared direct-chat history and quotes per viewer so marking unread or deleting a direct chat never alters the peer's read receipts or history.
 - Suppress both message pushes and call ringing/pushes while a chat is muted.

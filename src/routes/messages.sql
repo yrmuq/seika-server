@@ -1,5 +1,6 @@
 SELECT m.id, m.chat_id, m.sender_user_id, m.sender_bot_id,
        COALESCE(u.display_name, b.name, 'System') AS sender_name,
+       COALESCE(b.critical_push, false) AS critical_push,
        m.title, m.body, m.attachments, m.image_url, m.image_file, m.buttons,
        COALESCE((
            SELECT jsonb_agg(

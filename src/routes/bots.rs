@@ -614,7 +614,6 @@ struct AuthBot {
     id: Uuid,
     owner_id: Uuid,
     name: String,
-    critical_push: bool,
 }
 
 async fn authenticate_bot(
@@ -637,12 +636,11 @@ async fn authenticate_bot(
         owner_id: Uuid,
         name: String,
         api_token_hash: Vec<u8>,
-        critical_push: bool,
     }
 
     let row: Option<AuthRow> = if let Ok(uuid) = Uuid::parse_str(bot_ref.trim()) {
         sqlx::query_as(
-            "SELECT id, owner_id, name, api_token_hash, critical_push
+            "SELECT id, owner_id, name, api_token_hash
              FROM bots WHERE api_token_hash IS NOT NULL AND id = $1",
         )
         .bind(uuid)
@@ -650,7 +648,7 @@ async fn authenticate_bot(
         .await?
     } else {
         sqlx::query_as(
-            "SELECT id, owner_id, name, api_token_hash, critical_push
+            "SELECT id, owner_id, name, api_token_hash
              FROM bots WHERE api_token_hash IS NOT NULL AND LOWER(username) = LOWER($1)",
         )
         .bind(bot_ref.trim())
@@ -666,7 +664,6 @@ async fn authenticate_bot(
         id: row.id,
         owner_id: row.owner_id,
         name: row.name,
-        critical_push: row.critical_push,
     })
 }
 
@@ -1305,11 +1302,13 @@ async fn inbound_bot_webhook(
     };
 
     let mut tx = state.db.begin().await?;
-    sqlx::query("SELECT id FROM bots WHERE id=$1 FOR KEY SHARE")
-        .bind(bot.id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(ApiError::invalid_bot_token)?;
+    // Sample permission after uploads and keep it stable until both delivery paths agree.
+    let critical_push: bool =
+        sqlx::query_scalar("SELECT critical_push FROM bots WHERE id=$1 FOR SHARE")
+            .bind(bot.id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(ApiError::invalid_bot_token)?;
     super::chats::lock_sendable_chat(&mut tx, target_chat_id).await?;
     sqlx::query("SELECT 1 FROM chat_bots WHERE chat_id=$1 AND bot_id=$2 FOR KEY SHARE")
         .bind(target_chat_id)
@@ -1368,7 +1367,7 @@ async fn inbound_bot_webhook(
     let mut post = super::chats::message_json(&mut tx, target_chat_id, msg_id).await?;
     post["priority"] = serde_json::json!(priority);
     post["collapse"] = serde_json::json!(collapse);
-    post["bypass_mute"] = serde_json::json!(priority == "critical" && bot.critical_push);
+    post["bypass_mute"] = serde_json::json!(priority == "critical" && critical_push);
     let queued = crate::push::queue_message(
         &mut tx,
         target_chat_id,
@@ -1388,6 +1387,7 @@ async fn inbound_bot_webhook(
             .fetch_all(&mut *tx)
             .await?;
     tx.commit().await?;
+    state.ws.remember_bot_post(&post);
     let result = post_response(&post, queued);
     if let Err(e) =
         super::chat_actions::broadcast_message(&state, &members, "message.created", post).await

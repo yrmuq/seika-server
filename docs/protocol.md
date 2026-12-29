@@ -40,6 +40,8 @@ Send a new UUIDv7 in `client_id` for each distinct bot post. Reuse it for retrie
 
 `push_queued` indicates that a delivery was scheduled for at least one registered device. It does not confirm delivery. The queue survives restarts, checks the current preview, registration, mute and read state on each attempt and retries transient failures for up to 24 hours for messages or 30 seconds for calls. A delivery can repeat if the provider accepted it but the acknowledgement was lost. Deduplicate by message or call ID.
 
+Bot `message.created` events include `priority`, `collapse` and `bypass_mute`. Both `GET /api/v1/chats/:id/messages` and its `?id=<message UUID>` lookup return these fields while the server instance remembers the post. Each instance holds up to 4,096 recent bot notification settings in memory for up to 24 hours, including events received through Redis. After restart, eviction or a missed event, a missing bot priority means unknown. Skip local notifications for those posts and for `silent` posts. A `critical` post can bypass mute only when `bypass_mute` is true. History checks that the owner allowed this at publication and still allows it.
+
 ## Bot tokens
 
 Creating a bot or calling `POST /api/v1/bots/:id/reroll-token` as its owner returns the full `api_token` once. Save the complete value including `token_` in a credential store.

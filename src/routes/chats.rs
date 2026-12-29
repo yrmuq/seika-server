@@ -1356,6 +1356,11 @@ struct MessageRow {
     sender_user_id: Option<Uuid>,
     sender_bot_id: Option<Uuid>,
     sender_name: Option<String>,
+    #[serde(skip)]
+    critical_push: bool,
+    #[sqlx(skip)]
+    #[serde(flatten)]
+    bot_notice: Option<crate::ws::BotNotice>,
     title: Option<String>,
     body: String,
     attachments: serde_json::Value,
@@ -1398,7 +1403,12 @@ async fn list_messages(
     Ok(Json(
         rows.into_iter()
             .rev()
-            .map(MessageRow::redact_quote)
+            .map(|mut row| {
+                if let Some(bot) = row.sender_bot_id {
+                    row.bot_notice = state.ws.bot_notice(row.id, bot, row.critical_push);
+                }
+                row.redact_quote()
+            })
             .collect(),
     ))
 }
