@@ -18,7 +18,14 @@
 
 Seika Server lets a group run its own chat, voice calls and screen sharing. The Rust service uses `Axum` for HTTP and WebSocket traffic. A separate listener keeps the administration panel off the public site by default. `LiveKit` routes media between participants.
 
-<table align="center"><tr><td align="center"><img src="assets/screenshot-dark.webp" alt="Dark Theme"><br>Dark Theme</td><td align="center"><img src="assets/screenshot-light.webp" alt="Light Theme"><br>Light Theme</td></tr></table>
+<table align="center">
+  <tr>
+    <td align="center"><a href="assets/screenshot-dark.webp"><img src="assets/screenshot-dark.webp" alt="Administration dashboard with activity, recent events and users in the dark theme"></a><br>Dark Theme</td>
+    <td align="center"><a href="assets/screenshot-light.webp"><img src="assets/screenshot-light.webp" alt="Administration dashboard with activity, recent events and users in the light theme"></a><br>Light Theme</td>
+  </tr>
+</table>
+
+The dashboard shows sample accounts and activity.
 
 ---
 
