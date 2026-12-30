@@ -3,11 +3,15 @@ set -euo pipefail
 
 IMAGE="${1:?Usage: smoke.sh <image>}"
 
-# BuildKit may emit a separate empty WORKDIR layer. Only the complete Ubuntu copy may contain files.
-docker image history --no-trunc --format '{{.Size}}' "$IMAGE" | awk '
-    $1 != "0B" { layers++ }
-    END { print "Non-empty filesystem layers:", layers; exit layers != 1 }
+# WORKDIR may add a second layer even when /app already exists. Verify the instructions instead of byte counts.
+docker image history --no-trunc --format '{{.CreatedBy}}' "$IMAGE" | awk '
+    $1 == "COPY" { copies++ }
+    $1 == "WORKDIR" && $2 == "/app" { app++ }
+    $1 == "RUN" || $1 == "ADD" { other++ }
+    END { print "Copied roots:", copies, "application directories:", app; exit !(copies == 1 && app == 1 && !other) }
 '
+layers=$(docker image inspect --format '{{ len .RootFS.Layers }}' "$IMAGE")
+(( layers == 1 || layers == 2 ))
 docker run --rm --network=none --entrypoint /bin/sh "$IMAGE" -ec '
     test "$PWD" = /app
     test -s /etc/os-release
