@@ -4,6 +4,7 @@
 
 # Seika Server
 
+[![Latest release](https://img.shields.io/github/v/release/yrmuq/seika-server)](https://github.com/yrmuq/seika-server/releases/latest)
 [![License: GPL v3 or later](https://img.shields.io/badge/License-GPLv3%2B-blue.svg)](LICENSE)
 
 </div>
@@ -61,10 +62,10 @@ The server reclaims unreferenced chat uploads after seven days and schedules fil
 
 | Architecture | Status |
 |---|---|
-| `x86_64` (`linux/amd64`) | Configured release target. First public image unverified. |
+| `x86_64` (`linux/amd64`) | ✅ |
 | `arm64` (`linux/arm64`) | ❌ Unsupported |
 
-Check the selected release for a published image before installing.
+[Published container images](https://github.com/yrmuq/seika-server/pkgs/container/seika-server) are tagged by version, commit and `latest`. To match the 1.0.0 source archive, set `APP_TAG=v1.0.0`.
 
 ### Release Scheme
 
