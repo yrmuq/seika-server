@@ -30,6 +30,8 @@ RUN --mount=type=bind,source=packaging/image/ubuntu.txt,target=/tmp/ubuntu.txt \
     ca-certificates \
     tzdata \
     && rm -rf /var/lib/apt/lists/* \
+    && if dpkg-query -W -f='${db:Status-Status}' pebble 2>/dev/null | grep -qx installed; then dpkg --purge pebble; fi \
+    && rm -f /usr/bin/pebble \
     && useradd --system --uid 10001 --create-home --shell /usr/sbin/nologin seika \
     && mkdir -p /app /data/storage \
     && chown -R seika:seika /app /data
@@ -38,6 +40,11 @@ WORKDIR /app
 COPY --from=builder /src/target/release/seika-server /usr/local/bin/seika-server
 COPY --chown=seika:seika admin-ui /app/admin-ui
 COPY --chown=seika:seika languages /app/languages
+
+# Import the complete Ubuntu filesystem without retaining its unused supervisor in a lower layer.
+FROM scratch
+COPY --from=runtime / /
+WORKDIR /app
 
 ENV PUBLIC_BIND_ADDR=0.0.0.0:8080 \
     ADMIN_BIND_ADDR=0.0.0.0:8081 \

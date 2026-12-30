@@ -3,6 +3,9 @@ set -euo pipefail
 
 IMAGE="${1:?Usage: smoke.sh <image>}"
 
+test "$(docker image inspect --format '{{ len .RootFS.Layers }}' "$IMAGE")" = 1
+docker run --rm --network=none --entrypoint /bin/sh "$IMAGE" -ec 'test ! -e /usr/bin/pebble && test -s /etc/os-release'
+
 # 1. Verify binary starts and prints version
 VERSION_OUT="$(docker run --rm --network=none "$IMAGE" --version)"
 echo "Binary version: $VERSION_OUT"
