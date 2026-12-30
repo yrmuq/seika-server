@@ -1,0 +1,31 @@
+{$SEIKA_DOMAIN} {
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=63072000; includeSubDomains; preload"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+		-Server
+	}
+
+	handle /rtc* {
+		reverse_proxy livekit:7880
+	}
+
+	handle_path /ntfy/* {
+		reverse_proxy ntfy:80
+	}
+
+	handle {
+		reverse_proxy seika-server:8080
+	}
+}
+
+# Opt-in public admin subdomain: set ADMIN_PUBLIC_SITE=admin.your-domain.example and ADMIN_IP_ALLOWLIST in .env
+{$ADMIN_PUBLIC_SITE} {
+	@blocked not remote_ip {$ADMIN_IP_ALLOWLIST}
+	respond @blocked 403
+
+	reverse_proxy seika-server:8081
+}

@@ -1,0 +1,324 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="system" data-channel="stable">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Seika Admin</title>
+  <link rel="icon" type="image/png" href="/seika.png" />
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <header class="rail">
+    <button id="btn-menu" class="btn icon-btn" aria-controls="tabs-nav" aria-expanded="false" data-label="111" data-icon="menu"></button>
+    <button class="brand" data-go="overview" data-label="117" disabled>
+      <img src="/seika.png" alt="" width="32" height="32" />
+      <strong>Seika</strong> <span data-i18n="152">Admin</span>
+    </button>
+    <nav id="tabs-nav" data-label="92">
+      <button class="tab active" data-tab="overview" data-icon="overview" aria-current="page"><span data-i18n="11">Overview</span></button>
+      <button class="tab" data-tab="users" data-icon="users"><span data-i18n="12">Users</span></button>
+      <button class="tab" data-tab="invites" data-icon="invites"><span data-i18n="13">Invites</span></button>
+      <button class="tab" data-tab="chats" data-icon="chats"><span data-i18n="14">Chats</span></button>
+      <button class="tab" data-tab="bots" data-icon="bots"><span data-i18n="15">Bots</span></button>
+      <button class="tab" data-tab="audit" data-icon="audit"><span data-i18n="120">Audit log</span></button>
+    </nav>
+    <div class="controls" id="controls">
+      <label class="picker" id="language-picker" data-icon="language">
+        <span class="sr-only" data-i18n="18">Language</span>
+        <select id="lang-select" data-label="102">
+          <option value="auto" data-i18n="19">System</option>
+          <option value="en">English</option>
+          <option value="ru">Русский</option>
+        </select>
+      </label>
+      <label class="picker" id="theme-picker" data-icon="moon">
+        <span class="sr-only" data-i18n="17">Theme</span>
+        <select id="theme-select" data-label="103">
+          <option value="system" data-i18n="19">System</option>
+          <option value="light" data-i18n="20">Light</option>
+          <option value="dark" data-i18n="21">Dark</option>
+          <option value="rose-white" data-i18n="114">Rose White</option>
+          <option value="rose-black" data-i18n="115">Rose Black</option>
+        </select>
+      </label>
+      <button id="btn-profile" class="btn icon-btn hidden" aria-haspopup="dialog" data-label="118"></button>
+    </div>
+  </header>
+
+  <main>
+    <div id="alert-box" class="alert hidden" role="alert"></div>
+
+    <section id="login-view" class="card auth-card">
+      <div class="auth-mark" data-icon="shield"></div>
+      <h1 data-i18n="110">Administrator sign-in</h1>
+      <form id="login-form">
+        <label>
+          <span data-i18n="3">Username</span>
+          <input id="login-username" autocomplete="username" type="text" value="root" required />
+        </label>
+        <label>
+          <span data-i18n="4">Password</span>
+          <input id="login-password" autocomplete="current-password" type="password" required />
+        </label>
+        <button type="submit" class="btn primary" data-i18n="5">Continue</button>
+      </form>
+
+      <form id="totp-form" class="hidden">
+        <h2 data-i18n="6">TOTP Verification</h2>
+        <div id="totp-setup-box" class="secret-box hidden">
+          <p data-i18n="8">Scan or copy this TOTP secret into your authenticator app</p>
+          <div id="totp-qr-wrap" class="qr-wrap hidden">
+            <img id="totp-qr-img" alt="TOTP QR code" data-label="116" width="220" height="220" />
+          </div>
+          <div class="copy-row">
+            <code id="totp-secret-text"></code>
+            <button id="btn-copy-totp" type="button" class="btn secondary small" data-i18n="40">Copy</button>
+          </div>
+        </div>
+        <label>
+          <span data-i18n="7">Enter 6-digit authenticator code</span>
+          <input id="totp-code" autocomplete="one-time-code" type="text" inputmode="numeric" maxlength="6" required />
+        </label>
+        <button type="submit" class="btn primary" data-i18n="9">Verify &amp; Sign In</button>
+      </form>
+    </section>
+
+    <section id="dashboard-view" class="hidden">
+      <header class="page-head">
+        <div class="page-title">
+          <div class="domain hidden" id="server-domain"></div>
+          <h1 id="page-title" tabindex="-1" data-i18n="65">Server overview</h1>
+        </div>
+        <div class="tools">
+          <button id="btn-refresh" class="btn icon-btn secondary" data-label="38" data-icon="refresh"></button>
+          <button id="btn-user" class="btn primary hidden" data-label="28" data-icon="user-plus" aria-haspopup="dialog"><span data-i18n="119">Add</span></button>
+          <button id="btn-invite" class="btn primary" data-icon="plus" data-label="31" aria-haspopup="dialog"><span data-i18n="66">Invite</span></button>
+        </div>
+      </header>
+
+      <div id="list-tools" class="hidden">
+        <input id="list-search" type="search" autocomplete="off" maxlength="128" data-placeholder="147" />
+        <span id="list-count" role="status"></span>
+      </div>
+      <div id="tab-overview" class="tab-panel">
+        <div id="overview-grid"></div>
+        <div class="board">
+          <section class="card plot">
+            <div class="card-head">
+              <h2 data-i18n="67">Activity</h2>
+              <label class="period" data-icon="down">
+                <select id="period" data-label="97">
+                  <option value="7" data-i18n="71">7 days</option>
+                  <option value="14" data-i18n="72">14 days</option>
+                </select>
+              </label>
+            </div>
+            <div id="activity"></div>
+          </section>
+          <section class="card server">
+            <div class="card-head"><h2 data-i18n="68">Server</h2><span data-icon="server"></span></div>
+            <dl id="server-info"></dl>
+            <div class="call-count" data-icon="phone"><span data-i18n="26">Active calls</span><strong id="calls"></strong></div>
+          </section>
+          <section class="card recent-events">
+            <div class="card-head">
+              <h2 data-i18n="69">Recent events</h2>
+              <button class="link" data-go="audit" data-icon="right"><span data-i18n="70">View all</span></button>
+            </div>
+            <div id="events"></div>
+          </section>
+          <section class="card recent-accounts">
+            <div class="card-head">
+              <h2 data-i18n="12">Users</h2>
+              <button class="link" data-go="users" data-icon="right"><span data-i18n="70">View all</span></button>
+            </div>
+            <div id="accounts"></div>
+          </section>
+        </div>
+      </div>
+
+      <div id="tab-users" class="tab-panel hidden">
+        <table id="users-table" aria-labelledby="page-title">
+          <thead>
+            <tr>
+              <th scope="col" data-i18n="121">User</th>
+              <th scope="col" data-i18n="45">Role</th>
+              <th scope="col" data-i18n="43">Status</th>
+              <th scope="col"><span class="sr-only" data-i18n="44">Actions</span></th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+
+      <div id="tab-invites" class="tab-panel hidden">
+        <table id="invites-table" aria-labelledby="page-title">
+          <thead>
+            <tr>
+              <th scope="col" data-i18n="77">Code</th>
+              <th scope="col" data-i18n="122">Created</th>
+              <th scope="col" data-i18n="43">Status</th>
+              <th scope="col"><span class="sr-only" data-i18n="44">Actions</span></th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+
+      <div id="tab-chats" class="tab-panel hidden">
+        <table id="chats-table" aria-labelledby="page-title">
+          <thead>
+            <tr>
+              <th scope="col" data-i18n="123">Chat</th>
+              <th scope="col" data-i18n="46">Governance</th>
+              <th scope="col" data-i18n="47">Members</th>
+              <th scope="col"><span class="sr-only" data-i18n="44">Actions</span></th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+
+      <div id="tab-bots" class="tab-panel hidden">
+        <table id="bots-table" aria-labelledby="page-title">
+          <thead>
+            <tr>
+              <th scope="col" data-i18n="124">Bot</th>
+              <th scope="col" data-i18n="136">Bot username</th>
+              <th scope="col" data-i18n="137">Created</th>
+              <th scope="col"><span class="sr-only" data-i18n="44">Actions</span></th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+
+      <div id="tab-audit" class="tab-panel hidden">
+        <table id="audit-table" aria-labelledby="page-title">
+          <thead>
+            <tr>
+              <th scope="col" data-i18n="138">Action</th>
+              <th scope="col" data-i18n="139">Object</th>
+              <th scope="col" data-i18n="49">Timestamp</th>
+              <th scope="col"><span class="sr-only" data-i18n="44">Actions</span></th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+      <button id="btn-more" type="button" class="btn secondary hidden" data-i18n="149">Show more</button>
+    </section>
+  </main>
+
+  <dialog id="menu-dialog" aria-labelledby="menu-title">
+    <div class="card-head">
+      <h2 id="menu-title">Seika Admin</h2>
+      <button class="btn icon-btn close" type="button" data-label="125" data-icon="close"></button>
+    </div>
+    <div id="resize" role="separator" aria-controls="tabs-nav" aria-orientation="vertical" tabindex="0" data-label="91"></div>
+  </dialog>
+
+  <dialog id="profile-dialog" aria-labelledby="profile-title">
+    <div class="card-head">
+      <h2 id="profile-title" data-i18n="93">Administrator</h2>
+      <button class="btn icon-btn close" type="button" data-label="125" data-icon="close"></button>
+    </div>
+    <div id="admin-account" class="entry"></div>
+    <div id="preferences"></div>
+    <button id="btn-logout" class="option danger" data-icon="logout"><span data-i18n="10">Sign out</span></button>
+  </dialog>
+
+  <dialog id="user-dialog" aria-labelledby="user-title">
+    <div class="card-head">
+      <h2 id="user-title" data-i18n="126">New user</h2>
+      <button class="btn icon-btn close" type="button" data-label="125" data-icon="close"></button>
+    </div>
+    <form id="create-user-form" autocomplete="off">
+      <label>
+        <span data-i18n="48">Username</span>
+        <input id="new-username" type="text" autocomplete="off" required />
+      </label>
+      <label>
+        <span data-i18n="29">Display name</span>
+        <input id="new-display-name" type="text" />
+      </label>
+      <label>
+        <span data-i18n="127">Gender</span>
+        <select id="new-gender" required>
+          <option value="" selected disabled data-i18n="61">Select gender</option>
+          <option value="male" data-i18n="62">Male</option>
+          <option value="female" data-i18n="63">Female</option>
+          <option value="other" data-i18n="64">Other</option>
+        </select>
+      </label>
+      <label>
+        <span data-i18n="99">Password (at least 10 characters)</span>
+        <input id="new-password" type="password" autocomplete="new-password" required />
+      </label>
+      <button type="submit" class="btn primary" data-i18n="28">Create User</button>
+    </form>
+  </dialog>
+
+  <dialog id="invite-dialog" aria-labelledby="invite-title">
+    <div class="card-head">
+      <h2 id="invite-title" data-i18n="128">New invite</h2>
+      <button class="btn icon-btn close" type="button" data-label="125" data-icon="close"></button>
+    </div>
+    <form id="create-invite-form">
+      <label>
+        <span data-i18n="144">Expires in hours</span>
+        <input id="invite-hours" type="number" min="1" max="720" placeholder="Unlimited" />
+      </label>
+      <button type="submit" class="btn primary" data-i18n="31">Generate invite</button>
+    </form>
+    <div id="new-invite-box" class="secret-box hidden" aria-live="polite">
+      <span data-i18n="39">One-time invite code (shown once)</span>
+      <div class="copy-row">
+        <code id="new-invite-code"></code>
+      </div>
+      <button id="btn-copy-invite" type="button" class="btn primary" data-i18n="40">Copy</button>
+    </div>
+  </dialog>
+
+  <dialog id="detail-dialog" aria-labelledby="detail-title">
+    <div class="card-head">
+      <h2 id="detail-title"></h2>
+      <button class="btn icon-btn close" type="button" data-label="125" data-icon="close"></button>
+    </div>
+    <dl id="detail-fields"></dl>
+    <div id="detail-actions"></div>
+  </dialog>
+
+  <!-- Lucide, see Lucide-LICENSE.txt. -->
+  <svg class="icon-set" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="icon-overview" viewBox="0 0 24 24"><rect width="7" height="9" x="3" y="3" rx="1" /><rect width="7" height="5" x="14" y="3" rx="1" /><rect width="7" height="9" x="14" y="12" rx="1" /><rect width="7" height="5" x="3" y="16" rx="1" /></symbol>
+    <symbol id="icon-users" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" /><path d="M16 3.128a4 4 0 0 1 0 7.744" /><path d="M22 21v-2a4 4 0 0 0-3-3.87" /><circle cx="9" cy="7" r="4" /></symbol>
+    <symbol id="icon-invites" viewBox="0 0 24 24"><path d="M2 9a3 3 0 0 1 0 6v2a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-2a3 3 0 0 1 0-6V7a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2Z" /><path d="M13 5v2" /><path d="M13 17v2" /><path d="M13 11v2" /></symbol>
+    <symbol id="icon-chats" viewBox="0 0 24 24"><path d="M16 10a2 2 0 0 1-2 2H6.828a2 2 0 0 0-1.414.586l-2.202 2.202A.71.71 0 0 1 2 14.286V4a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z" /><path d="M20 9a2 2 0 0 1 2 2v10.286a.71.71 0 0 1-1.212.502l-2.202-2.202A2 2 0 0 0 17.172 19H10a2 2 0 0 1-2-2v-1" /></symbol>
+    <symbol id="icon-bots" viewBox="0 0 24 24"><path d="M12 8V4H8" /><rect width="16" height="12" x="4" y="8" rx="2" /><path d="M2 14h2" /><path d="M20 14h2" /><path d="M15 13v2" /><path d="M9 13v2" /></symbol>
+    <symbol id="icon-audit" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" /><path d="M3 3v5h5" /><path d="M12 7v5l4 2" /></symbol>
+    <symbol id="icon-menu" viewBox="0 0 24 24"><path d="M4 5h16" /><path d="M4 12h16" /><path d="M4 19h16" /></symbol>
+    <symbol id="icon-logout" viewBox="0 0 24 24"><path d="m16 17 5-5-5-5" /><path d="M21 12H9" /><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" /></symbol>
+    <symbol id="icon-moon" viewBox="0 0 24 24"><path d="M20.985 12.486a9 9 0 1 1-9.473-9.472c.405-.022.617.46.402.803a6 6 0 0 0 8.268 8.268c.344-.215.825-.004.803.401" /></symbol>
+    <symbol id="icon-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4" /><path d="M12 2v2" /><path d="M12 20v2" /><path d="m4.93 4.93 1.41 1.41" /><path d="m17.66 17.66 1.41 1.41" /><path d="M2 12h2" /><path d="M20 12h2" /><path d="m6.34 17.66-1.41 1.41" /><path d="m19.07 4.93-1.41 1.41" /></symbol>
+    <symbol id="icon-shield" viewBox="0 0 24 24"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z" /><path d="m9 12 2 2 4-4" /></symbol>
+    <symbol id="icon-refresh" viewBox="0 0 24 24"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8" /><path d="M21 3v5h-5" /><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16" /><path d="M8 16H3v5" /></symbol>
+    <symbol id="icon-plus" viewBox="0 0 24 24"><path d="M5 12h14" /><path d="M12 5v14" /></symbol>
+    <symbol id="icon-server" viewBox="0 0 24 24"><rect width="20" height="8" x="2" y="2" rx="2" ry="2" /><rect width="20" height="8" x="2" y="14" rx="2" ry="2" /><line x1="6" x2="6.01" y1="6" y2="6" /><line x1="6" x2="6.01" y1="18" y2="18" /></symbol>
+    <symbol id="icon-phone" viewBox="0 0 24 24"><path d="M13.832 16.568a1 1 0 0 0 1.213-.303l.355-.465A2 2 0 0 1 17 15h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2A18 18 0 0 1 2 4a2 2 0 0 1 2-2h3a2 2 0 0 1 2 2v3a2 2 0 0 1-.8 1.6l-.468.351a1 1 0 0 0-.292 1.233 14 14 0 0 0 6.392 6.384" /></symbol>
+    <symbol id="icon-right" viewBox="0 0 24 24"><path d="M5 12h14" /><path d="m12 5 7 7-7 7" /></symbol>
+    <symbol id="icon-arrow" viewBox="0 0 24 24"><path d="M7 7h10v10" /><path d="M7 17 17 7" /></symbol>
+    <symbol id="icon-next" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6" /></symbol>
+    <symbol id="icon-more" viewBox="0 0 24 24"><circle cx="12" cy="12" r="1" /><circle cx="19" cy="12" r="1" /><circle cx="5" cy="12" r="1" /></symbol>
+    <symbol id="icon-reset" viewBox="0 0 24 24"><path d="M2.586 17.414A2 2 0 0 0 2 18.828V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.172a2 2 0 0 0 1.414-.586l.814-.814a6.5 6.5 0 1 0-4-4z" /><circle cx="16.5" cy="7.5" r=".5" fill="currentColor" /></symbol>
+    <symbol id="icon-lock" viewBox="0 0 24 24"><rect width="18" height="11" x="3" y="11" rx="2" ry="2" /><path d="M7 11V7a5 5 0 0 1 10 0v4" /></symbol>
+    <symbol id="icon-unlock" viewBox="0 0 24 24"><rect width="18" height="11" x="3" y="11" rx="2" ry="2" /><path d="M7 11V7a5 5 0 0 1 9.9-1" /></symbol>
+    <symbol id="icon-remove" viewBox="0 0 24 24"><path d="M10 11v6" /><path d="M14 11v6" /><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6" /><path d="M3 6h18" /><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" /></symbol>
+    <symbol id="icon-close" viewBox="0 0 24 24"><path d="M18 6 6 18" /><path d="m6 6 12 12" /></symbol>
+    <symbol id="icon-user-plus" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" /><circle cx="9" cy="7" r="4" /><line x1="19" x2="19" y1="8" y2="14" /><line x1="22" x2="16" y1="11" y2="11" /></symbol>
+    <symbol id="icon-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6" /></symbol>
+    <symbol id="icon-language" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.5"/><path d="M2.5 12h19M12 2.5c-5.5 5-5.5 14 0 19 5.5-5 5.5-14 0-19"/></symbol>
+  </svg>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

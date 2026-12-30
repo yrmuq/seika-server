@@ -1,0 +1,35 @@
+name: Distribution recovery
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        type: choice
+        options: [cancel, investigate]
+        default: cancel
+        required: true
+      reservation:
+        type: string
+        description: Unpublished draft ID to cancel
+      commit:
+        type: string
+        description: Reserved commit SHA
+      tag:
+        type: string
+        description: Published release tag to investigate
+
+permissions:
+  contents: write
+  actions: read
+  packages: write
+
+jobs:
+  recovery:
+    if: github.ref == 'refs/heads/main'
+    uses: yrmuq/.github/.github/workflows/docker-recover.yml@main
+    with:
+      action: ${{ inputs.action }}
+      tag: ${{ inputs.tag || '' }}
+      image: ghcr.io/${{ github.repository }}
+      reservation: ${{ inputs.reservation || '' }}
+      commit: ${{ inputs.commit || '' }}

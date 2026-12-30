@@ -1,0 +1,23 @@
+name: Verify reserved commit
+
+on:
+  workflow_dispatch:
+    inputs:
+      reservation:
+        type: string
+        required: true
+      revision:
+        type: string
+        required: true
+
+permissions: {}
+
+jobs:
+  version:
+    permissions:
+      contents: read
+      statuses: write
+    uses: yrmuq/.github/.github/workflows/version-status.yml@main
+    with:
+      reservation: ${{ inputs.reservation }}
+      revision: ${{ inputs.revision }}

@@ -1,0 +1,26 @@
+name: Development build
+run-name: Development ${{ github.sha }}
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [dev]
+    paths-ignore:
+      - README.md
+      - VERSION
+      - .github/**
+      - docs/**
+      - assets/**
+      - chit/**
+      - .trivyignore.yaml
+      - renovate.json
+
+permissions: {}
+
+jobs:
+  dev:
+    permissions:
+      contents: write
+      actions: read
+      packages: write
+    uses: yrmuq/.github/.github/workflows/docker-dev.yml@main

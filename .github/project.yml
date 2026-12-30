@@ -1,0 +1,29 @@
+profile: docker
+version_status: true
+name: SeikaServer
+id: yrmuq.seika-server
+ecosystem: docker
+architectures: [x86_64]
+formats: [docker]
+versions: [VERSION, Cargo.toml, Cargo.lock]
+inputs:
+  - Dockerfile
+  - .dockerignore
+  - packaging/image/ubuntu.txt
+  - packaging/image/check.sh
+  - Cargo.toml
+  - Cargo.lock
+  - deploy/docker-compose.yml
+  - deploy/caddy/Caddyfile
+  - deploy/livekit/livekit.yaml
+  - packaging/image/database.sh
+  - packaging/image/session.py
+  - packaging/image/smoke.sh
+commands:
+  check: bash packaging/image/check.sh
+  test: bash packaging/image/smoke.sh "$IMAGE"
+docker:
+  refresh_input: packaging/image/ubuntu.txt
+  license: GPL-3.0-or-later
+  variants:
+    default: Dockerfile

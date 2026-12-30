@@ -1,0 +1,19 @@
+name: Infrastructure
+
+on:
+  push:
+    branches: [main, dev]
+    paths: ['.github/**', 'renovate.json']
+
+permissions:
+  contents: read
+
+jobs:
+  infra:
+    uses: yrmuq/.github/.github/workflows/validate.yml@main
+  check:
+    needs: infra
+    runs-on: ubuntu-26.04
+    if: always() && !cancelled()
+    steps:
+      - run: test "${{ needs.infra.result }}" = success

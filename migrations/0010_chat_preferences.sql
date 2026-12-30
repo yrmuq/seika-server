@@ -1,0 +1,5 @@
+ALTER TABLE chat_members
+    ADD COLUMN muted_until BIGINT NOT NULL DEFAULT 0 CHECK (muted_until >= -1),
+    ADD COLUMN manual_unread BOOLEAN NOT NULL DEFAULT FALSE,
+    ADD COLUMN cleared_at TIMESTAMPTZ,
+    ADD COLUMN hidden BOOLEAN NOT NULL DEFAULT FALSE;
