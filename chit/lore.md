@@ -26,6 +26,7 @@
 - Communist groups forbid direct member/bot edits, renames, and avatar changes: add/remove requires strictly >50% of all current group members, name/avatar votes allow members to submit competing options and pick the plurality winner at expiry, and new non-founder members wait `VOTE_MIN_MEMBERSHIP_HOURS` before initiating votes.
 - Owner-mode group creators cannot leave without either transferring ownership to a member active within `OWNER_TRANSFER_ACTIVE_DAYS`, converting the group to communist mode, or deleting the group when they are the sole remaining member.
 - Preserve the original storage keys for the stable admin panel. Separate the development panel’s browser preferences and login session, even when both builds use the same origin at different times.
+- Copy the complete Ubuntu runtime into a clean final layer to exclude the unused Pebble supervisor from the shipped image. Keep the application working directory at `/app`.
 - Keep the package refresh input mounted at the package installation step of both image stages. A stable release can require Ubuntu package updates without a change to the base image digest.
 - Connection-aware clients confirm media sessions after LiveKit connects. Count only overlapping participation in conversation duration so ringing and reconnect gaps do not inflate it.
 - One call occupies one message at its original start time. Update it in place so later chat messages keep their position and sidebar preview.

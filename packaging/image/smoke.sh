@@ -3,8 +3,16 @@ set -euo pipefail
 
 IMAGE="${1:?Usage: smoke.sh <image>}"
 
-test "$(docker image inspect --format '{{ len .RootFS.Layers }}' "$IMAGE")" = 1
-docker run --rm --network=none --entrypoint /bin/sh "$IMAGE" -ec 'test ! -e /usr/bin/pebble && test -s /etc/os-release'
+# BuildKit may emit a separate empty WORKDIR layer. Only the complete Ubuntu copy may contain files.
+docker image history --no-trunc --format '{{.Size}}' "$IMAGE" | awk '
+    $1 != "0B" { layers++ }
+    END { print "Non-empty filesystem layers:", layers; exit layers != 1 }
+'
+docker run --rm --network=none --entrypoint /bin/sh "$IMAGE" -ec '
+    test "$PWD" = /app
+    test -s /etc/os-release
+    if test -e /usr/bin/pebble || command -v pebble; then exit 1; fi
+'
 
 # 1. Verify binary starts and prints version
 VERSION_OUT="$(docker run --rm --network=none "$IMAGE" --version)"
