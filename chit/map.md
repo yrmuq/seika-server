@@ -8,7 +8,7 @@
 - `src/storage.rs` — `StorageBackend` trait with AES-256-GCM encrypted local volume and SigV4 S3-compatible backend plus TTL cleanup.
 - `src/livekit.rs` — LiveKit JWT access token generator and screen-share quality preset definitions.
 - `src/push.rs` formats and sends ntfy, UnifiedPush and FCM HTTP v1 deliveries. `src/push/queue.rs` and migration 0016 schedule each recipient in the writer transaction and recheck eligibility on retries.
-- `src/webhooks.rs` — Link button (`sign`, `url`) and HTTP(S) URL validation for inbound bot messages. `src/routes/bots.rs` issues and rotates bot tokens and handles JSON/multipart inbound posts (with optional inline `attachments` and `image_file` uploads). Migration 0009 revokes legacy credentials and stores the normalized token hash.
+- `src/webhooks.rs` — HTTP(S) URLs and strict local file button validation for inbound bot messages. `src/routes/bots.rs` issues and rotates bot tokens and restricts local buttons to the owner’s direct chat before processing JSON/multipart uploads or receipts (with optional inline `attachments` and `image_file` uploads). Migration 0009 revokes legacy credentials and stores the normalized token hash.
 - `src/ws.rs` — Real-time WebSocket hub with session revocation, bounded local queues and optional Redis fan-out, expiring per-instance presence snapshots and targeted resync after publish failures.
 - `src/routes/bots.rs` and `src/ws.rs` cache recent bot notification settings locally and on receipt of Redis events. `src/routes/chats.rs` checks current bot permission from `src/routes/messages.sql` before returning them in history.
 - `src/i18n.rs` — UTF-8 INI catalog loader (`languages/English.ini`, `languages/Russian.ini`) with BOM tolerance and English fallback.

@@ -1824,6 +1824,7 @@ dependencies = [
  "hmac",
  "jsonwebtoken",
  "mime_guess",
+ "percent-encoding",
  "qrcode",
  "rand 0.8.8",
  "redis",

@@ -104,7 +104,7 @@ assert request(read + first["id"], {}, viewer)["at"] == second["created_at"]
 assert request(dm, token=viewer)["unread_count"] == 0
 assert request(dm + "/messages?before=" + second["id"], token=viewer) == [first]
 
-bot = request("bots", {"name": "Example"}, token)
+bot = request("bots", {"name": "Example", "is_private": False}, token)
 webhook = "webhooks/bot/" + bot["id"]
 payload = {"title": "Forecast", "client_id": str(key)}
 with concurrent.futures.ThreadPoolExecutor(4) as pool:
@@ -126,6 +126,22 @@ remaining = request(bot_messages, token=token)
 assert [m["id"] for m in remaining] == [reply["id"]]
 assert remaining[0]["reply"] == post["id"] and remaining[0].get("quote") is None
 assert not {"priority", "collapse", "bypass_mute", "critical_push"}.intersection(remaining[0])
+
+# A local path is opaque data. Only the bot's own private conversation can receive it.
+local = {"sign": "Watch", "url": "file:///mnt/nas/%D0%AF%20%5B12%5D.mkv"}
+online = {"sign": "Info", "url": "https://example.org/details"}
+with_file = {"title": "Ready", "buttons": [local, online]}
+for dest in ({}, {"chat": bot["dm_chat_id"]}):
+    sent = request(webhook, {**with_file, **dest}, bot["api_token"])
+    assert sent["buttons"] == [local, online]
+    assert request(bot_messages + "?id=" + sent["id"], token=token)[0]["buttons"] == sent["buttons"]
+other_dm = request("bots/" + bot["id"] + "/open", {}, viewer)
+request("chats/" + group["id"] + "/bots", {"bot_id": bot["id"]}, token)
+for dest in (other_dm["id"], group["id"]):
+    request(webhook, {**with_file, "chat": dest}, bot["api_token"], status=403)
+    assert request(webhook, {"title": "Info", "chat": dest, "buttons": [online]},
+                   bot["api_token"])["buttons"] == [online]
+request(webhook, {"title": "Image", "image_url": local["url"]}, bot["api_token"], status=400)
 
 
 # A muted or silent post may have no queued push. History should still match its live event.

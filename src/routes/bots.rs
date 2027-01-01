@@ -667,17 +667,31 @@ async fn authenticate_bot(
     })
 }
 
-async fn resolve_bot_chat(state: &AppState, bot: &AuthBot, chat: Option<Uuid>) -> ApiResult<Uuid> {
+async fn resolve_bot_chat(
+    state: &AppState,
+    bot: &AuthBot,
+    chat: Option<Uuid>,
+    owner_only: bool,
+) -> ApiResult<Uuid> {
     if let Some(cid) = chat {
-        let allowed: Option<(Uuid,)> =
-            sqlx::query_as("SELECT bot_id FROM chat_bots WHERE chat_id = $1 AND bot_id = $2")
-                .bind(cid)
-                .bind(bot.id)
-                .fetch_optional(&state.db)
-                .await?;
-        if allowed.is_none() {
+        let owner_dm: Option<bool> = sqlx::query_scalar(
+            "SELECT c.kind='direct' AND c.direct_key IS NOT DISTINCT FROM $3
+                FROM chat_bots cb JOIN chats c ON c.id=cb.chat_id
+                WHERE cb.chat_id=$1 AND cb.bot_id=$2",
+        )
+        .bind(cid)
+        .bind(bot.id)
+        .bind(format!("bot:{}:{}", bot.id, bot.owner_id))
+        .fetch_optional(&state.db)
+        .await?;
+        if owner_dm.is_none() {
             return Err(ApiError::bot_forbidden(
                 "Bot has not been added to the target chat",
+            ));
+        }
+        if owner_only && owner_dm != Some(true) {
+            return Err(ApiError::bot_forbidden(
+                "Local file buttons are restricted to the bot owner's direct chat",
             ));
         }
         return Ok(cid);
@@ -1274,7 +1288,8 @@ async fn inbound_bot_webhook(
         .filter(|s| !s.is_empty())
         .map(|s| s.chars().take(64).collect::<String>());
 
-    let target_chat_id = resolve_bot_chat(&state, &bot, req.chat).await?;
+    let owner_only = buttons.iter().any(|b| b.url.starts_with("file:"));
+    let target_chat_id = resolve_bot_chat(&state, &bot, req.chat, owner_only).await?;
     if let Some(key) = req.client_id {
         if key.get_version_num() != 7 {
             return Err(ApiError::validation("client_id must be UUIDv7"));
