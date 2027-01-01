@@ -78,7 +78,9 @@ Choose JSON for a text or link notification. For example, a deployment can send 
 | `priority` | `silent`, `normal` (default), `high` or `critical`. Only owner-authorized critical notifications can bypass muting. |
 | `collapse` | The server keeps the first 64 characters of the notification grouping key. |
 
-Image and button URLs must use HTTP or HTTPS, contain no credentials and fit within 2,048 bytes. Clients may block external images.
+Image and web button URLs must use HTTP or HTTPS, contain no credentials and fit within 2,048 bytes. Clients may block external images.
+
+In the bot owner's direct chat only, a button can also use an absolute `file:///` URL such as `file:///mnt/nas/Film%2012.mkv`. Omit `chat` or specify the owner's bot chat ID. The same 2,048-byte limit applies. Use UTF-8 percent encoding for reserved characters. Hosts, empty or relative path components, encoded separators, control characters, queries and fragments are invalid. The server stores the link without opening the file. Other destinations reject the entire post with HTTP 403. Desktop asks before opening a file for the first time for each bot. Android hides local buttons and keeps web buttons.
 
 Choose Form-Data for uploads. This example sends a poster image and an attachment in the same request.
 

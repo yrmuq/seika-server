@@ -28,7 +28,7 @@
 | `SEIKA-SRV-3002` | Storage backend read, write, encryption, or deletion failure. |
 | `SEIKA-SRV-3003` | Database access failed while selecting or retiring expired storage objects. Cleanup will retry. |
 | `SEIKA-SRV-4001` | Invalid or revoked bot webhook token. |
-| `SEIKA-SRV-4002` | Bot is not permitted to post in the target chat. |
+| `SEIKA-SRV-4002` | Bot cannot post in the target chat, including local file buttons outside its owner's direct chat. |
 | `SEIKA-SRV-5001` | Call session error or LiveKit token generation failure. |
 | `SEIKA-SRV-5004` | Call or connection ended. Close this media session. |
 | `SEIKA-SRV-5003` | Repeat ring requested within the ten-second cooldown for that call and recipient. |

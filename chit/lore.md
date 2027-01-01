@@ -6,6 +6,8 @@
 
 ## Required Behavior
 
+- Accept local file buttons only in the sending bot's own direct chat with its owner. Store the URL as data, never open it or allow it as an image.
+
 - Compute last_message_is_mine per viewer from the same visible message as the chat preview. Calls and empty chats never get delivery marks.
 - Check optional mobile edit and clear timestamps under the chat lock after resolving existing send receipts. Repeated group requests with one client ID must not create duplicates.
 - Reserve optional client UUIDv7 message receipts atomically with the message. Preserve acknowledgements across deletion without exposing cleared content.
